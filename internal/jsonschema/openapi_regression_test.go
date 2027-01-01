@@ -3,6 +3,7 @@ package jsonschema_test
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/pangolin-framework/pangolin/internal/jsonschema"
@@ -15,7 +16,7 @@ func TestOpenAPIByteSliceWireType(t *testing.T) {
 		t.Fatal(err)
 	}
 	wire, _ := json.Marshal(binary{1, 2, 3})
-	if string(wire) != "\"AQID\"" || got["type"] != "string" || got["contentEncoding"] != "base64" {
+	if string(wire) != "\"AQID\"" || !reflect.DeepEqual(got["type"], []any{"string", "null"}) || got["contentEncoding"] != "base64" {
 		t.Fatalf("wire=%s schema=%v", wire, got)
 	}
 	fixed, err := jsonschema.CompileOpenAPI[[3]byte]()

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 )
 
 // CompileOpenAPI compiles T into an OpenAPI 3.1 / JSON Schema 2020-12 schema.
@@ -78,7 +79,7 @@ func compileOpenAPIValue(t reflect.Type, path string, active map[reflect.Type]bo
 		if t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 {
 			ptr := reflect.PointerTo(t.Elem())
 			if !ptr.Implements(reflect.TypeFor[json.Marshaler]()) && !ptr.Implements(reflect.TypeFor[encoding.TextMarshaler]()) {
-				return map[string]any{"type": "string", "contentEncoding": "base64"}, nil
+				return makeNullable(map[string]any{"type": "string", "contentEncoding": "base64"}), nil
 			}
 		}
 		itemSchema, err := compileOpenAPIValue(t.Elem(), path+"[]", active)
@@ -191,6 +192,25 @@ func collectOpenAPIStructFields(t reflect.Type, path string, active map[reflect.
 		fieldSchema, err := compileOpenAPIValue(f.Type, fieldPath, active)
 		if err != nil {
 			return err
+		}
+		// encoding/json quotes scalar fields tagged with ",string". Non-scalar
+		// fields and types with their own JSON representation keep that representation.
+		if slices.Contains(strings.Split(jsonTag, ",")[1:], "string") {
+			ft := f.Type
+			ptr := ft.Kind() == reflect.Ptr && ft.Name() == ""
+			if ptr {
+				ft = ft.Elem()
+			}
+			if !implementsProvider(ft) && !reflect.PointerTo(ft).Implements(reflect.TypeFor[json.Marshaler]()) {
+				switch ft.Kind() {
+				case reflect.Bool, reflect.String, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+					reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr, reflect.Float32, reflect.Float64:
+					fieldSchema = map[string]any{"type": "string"}
+					if ptr {
+						fieldSchema = makeNullable(fieldSchema)
+					}
+				}
+			}
 		}
 		applySchemaTag(fieldSchema, tagOpts)
 		isOptional := f.Type.Kind() == reflect.Ptr || omitEmpty

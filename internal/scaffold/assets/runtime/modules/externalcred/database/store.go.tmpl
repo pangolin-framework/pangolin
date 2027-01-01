@@ -381,6 +381,59 @@ func (s *Store) ListConnections(ctx context.Context, tenantID string) ([]externa
 	return out, err
 }
 
+// changeGeneration serializes completion with revocation even when no token
+// exists yet. A zero increment takes the same row lock without revoking.
+func (s *Store) changeGeneration(ctx context.Context, ex execAdapter, tenant, kind, id string, delta int64) error {
+	d := s.Dialect.Effective()
+	table := d.Table("pangolin_externalcred", "oauth_generations")
+	q := fmt.Sprintf("INSERT INTO %s(tenant_id,subject_kind,subject_id,generation) VALUES(%s)", table, d.Placeholders(1, 4))
+	if d.Engine == dbport.EngineMySQL {
+		q += " ON DUPLICATE KEY UPDATE generation=generation+" + d.Placeholder(5)
+	} else {
+		q += " ON CONFLICT(tenant_id,subject_kind,subject_id) DO UPDATE SET generation=" + table + ".generation+" + d.Placeholder(5)
+	}
+	_, err := ex.exec(ctx, q, tenant, kind, id, delta, delta)
+	return err
+}
+
+func (s *Store) OAuthRevision(ctx context.Context, tenantID, connectionID string, principal scope.PrincipalRef) (externalcred.OAuthRevision, error) {
+	var rev externalcred.OAuthRevision
+	if s == nil || s.DB == nil || ctx == nil || tenantID == "" || connectionID == "" || principal.ID == "" || (principal.Kind != "user" && principal.Kind != "service") {
+		return rev, externalcred.ErrInvalid
+	}
+	err := s.withExec(ctx, tenantID, false, func(ex execAdapter) error {
+		var err error
+		rev, err = s.oauthRevision(ctx, ex, tenantID, connectionID, principal, false)
+		return err
+	})
+	return rev, err
+}
+
+func (s *Store) oauthRevision(ctx context.Context, ex execAdapter, tenant, id string, principal scope.PrincipalRef, lock bool) (externalcred.OAuthRevision, error) {
+	var rev externalcred.OAuthRevision
+	d := s.Dialect.Effective()
+	table := d.Table("pangolin_externalcred", "oauth_generations")
+	clause := ""
+	if lock {
+		// The caller already holds the principal lock (and SQLite writer lock).
+		var err error
+		clause, err = d.RowLockClause(dbport.RowLockUpdate)
+		if err != nil {
+			return rev, err
+		}
+	}
+	q := fmt.Sprintf(`SELECT c.version,
+ COALESCE((SELECT generation FROM %s WHERE tenant_id=c.tenant_id AND subject_kind='connection' AND subject_id=c.connection_id),0),
+ COALESCE((SELECT generation FROM %s WHERE tenant_id=c.tenant_id AND subject_kind=%s AND subject_id=%s),0)
+ FROM %s c WHERE c.tenant_id=%s AND c.connection_id=%s%s`,
+		table, table, d.Placeholder(1), d.Placeholder(2), s.connsTable(), d.Placeholder(3), d.Placeholder(4), clause)
+	err := ex.queryRow(ctx, q, principal.Kind, principal.ID, tenant, id).Scan(&rev.ConnectionVersion, &rev.ConnectionGeneration, &rev.PrincipalGeneration)
+	if errors.Is(err, dbport.ErrNoRows) || errors.Is(err, sql.ErrNoRows) {
+		return rev, externalcred.ErrNotFound
+	}
+	return rev, err
+}
+
 func (s *Store) DeleteConnection(ctx context.Context, tenantID, connectionID string) error {
 	if s == nil || s.DB == nil || ctx == nil || tenantID == "" || connectionID == "" {
 		return externalcred.ErrInvalid
@@ -395,7 +448,7 @@ func (s *Store) DeleteConnection(ctx context.Context, tenantID, connectionID str
 		if aff == 0 {
 			return externalcred.ErrNotFound
 		}
-		return nil
+		return s.changeGeneration(ctx, ex, tenantID, "connection", connectionID, 1)
 	})
 }
 
@@ -425,6 +478,17 @@ func (s *Store) GetPrincipalToken(ctx context.Context, tenantID, connectionID st
 }
 
 func (s *Store) UpsertPrincipalToken(ctx context.Context, tok externalcred.PrincipalToken) (externalcred.PrincipalToken, error) {
+	return s.upsertPrincipalToken(ctx, tok, nil)
+}
+
+func (s *Store) BindOAuthToken(ctx context.Context, tok externalcred.PrincipalToken, expected externalcred.OAuthRevision) (externalcred.PrincipalToken, error) {
+	if ctx == nil || !errors.Is(uow.Check(ctx, false), uow.ErrRequired) {
+		return externalcred.PrincipalToken{}, externalcred.ErrInvalid
+	}
+	return s.upsertPrincipalToken(ctx, tok, &expected)
+}
+
+func (s *Store) upsertPrincipalToken(ctx context.Context, tok externalcred.PrincipalToken, expected *externalcred.OAuthRevision) (externalcred.PrincipalToken, error) {
 	if s == nil || s.DB == nil || ctx == nil {
 		return externalcred.PrincipalToken{}, externalcred.ErrInvalid
 	}
@@ -439,6 +503,18 @@ func (s *Store) UpsertPrincipalToken(ctx context.Context, tok externalcred.Princ
 	}
 	var out externalcred.PrincipalToken
 	err := s.withExec(ctx, tok.TenantID, true, func(ex execAdapter) error {
+		if expected != nil {
+			if err := s.changeGeneration(ctx, ex, tok.TenantID, tok.Principal.Kind, tok.Principal.ID, 0); err != nil {
+				return err
+			}
+			current, err := s.oauthRevision(ctx, ex, tok.TenantID, tok.ConnectionID, tok.Principal, true)
+			if err != nil {
+				return err
+			}
+			if current != *expected {
+				return externalcred.ErrOAuthState
+			}
+		}
 		d := s.Dialect.Effective()
 		now := s.now()
 		ts := dbport.TimestampParam(d, now)
@@ -543,6 +619,12 @@ func (s *Store) RevokeAllPrincipalTokens(ctx context.Context, tenantID string, p
 		return externalcred.ErrInvalid
 	}
 	return s.withExec(ctx, tenantID, true, func(ex execAdapter) error {
+		if principal.Kind != "user" && principal.Kind != "service" {
+			return externalcred.ErrInvalid
+		}
+		if err := s.changeGeneration(ctx, ex, tenantID, principal.Kind, principal.ID, 1); err != nil {
+			return err
+		}
 		d := s.Dialect.Effective()
 		q := fmt.Sprintf(
 			"UPDATE %s SET state=%s, access_token_enc='[REVOKED]', refresh_token_enc='', version=version+1, updated_at=%s WHERE tenant_id=%s AND principal_kind=%s AND principal_id=%s",

@@ -637,7 +637,7 @@ func TestUC_EXT_09_ExternalCredEncryptionRedactionAndDeletionHook(t *testing.T) 
 	}
 	defer res.Pool().Close()
 	d := res.Dialect()
-	mrun, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"externalcred": ecdb.MigrationsFor(d.Engine)}), 4980002, 5000000)
+	mrun, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"externalcred": ecdb.MigrationsFor(d.Engine)}), 4980003, 5000000)
 	if err := mrun.Apply(ctx, []migration.ModuleMigrations{{Module: "externalcred", Directory: "externalcred"}}); err != nil {
 		t.Fatal(err)
 	}

@@ -115,7 +115,7 @@ This branch tracks the in-development **`panGOlin Framework v0.12.0-dev`** relea
   - Decisions & Rules Engine: [`modules/decisions`, `cel`, `stateful`, `ai`, and `modules/workflow/cel`](modules/decisions-and-rules.md) (`4970001`–`4970003`) and [conditional dynamic workflows](modules/approvals-and-dynamic-workflow.md)
   - Passwordless & Directory Sync: [WebAuthn / Passkeys (`modules/identity/webauthn`, `4970004`, `4970006`)](security/auth-modules/webauthn.md) and [SCIM 2.0 (`modules/scim`, `4970005`)](security/auth-modules/scim.md)
   - Config & Secrets: [Reorderable `config.Builder`, multi-source `SecretStore`, `kernel/config/oskeyring`](fundamentals/secrets.md), and [`pangolin secrets` CLI](reference/cli-secrets.md)
-  - Dynamic & External Authz (Mode C / ADR-28): [`security/scope/external`, `RoleTemplateStore` (`4980001`), `modules/externalcred` (`4980002`), `modules/decisions/policy`](security/dynamic-and-external-authorization.md), `--authority external`, and non-blocking `CheckAuthzDesign`
+  - Dynamic & External Authz (Mode C / ADR-28): [`security/scope/external`, `RoleTemplateStore` (`4980001`), `modules/externalcred` (`4980002`–`4980003`), `modules/decisions/policy`](security/dynamic-and-external-authorization.md), `--authority external`, and non-blocking `CheckAuthzDesign`
   - Unified Paging & Query DTOs (ADR-29): [`application/paging`, keyset SQL, `DecodeQuery`, `TypedQueryEndpoint`, automatic OpenAPI 3.1 DTO schemas, and 5-module `Paged*Store`](data/paging-and-dto.md)
 
 > **Usage Boundary**: Public docs cover only implemented and verified features. Before adopting in production, review **[Feature Compatibility & Support Boundaries](reference/compatibility.md)** for database and module boundaries.

@@ -22,6 +22,8 @@ const sharedAIGuardrailRules = `## Mandatory Architecture Invariants
    - Seeding: «persistence/seed.Runner» via «pangolin seed --dry-run» before applying.
    - Guardrails: «tools/archguard» (static checks enforced by «pangolin check» and «archguard_test.go»).
    - Authorization: «security/policy» («PermissionDefinition», «policy.Require», «ResourcePolicy», «RoleTemplateStore», «RoleResolver», «BatchRuleEvaluator»), «security/scope/external» (Mode C external authority), «modules/externalcred» (OAuth2 PKCE without «id_token» + machine tokens), and «modules/decisions/policy» (CEL/DMN bridge).
+   - With «externalcred», apply migrations through «4980003». Use «OAuthFlowStore» for PKCE and keep exchanges outside UOWs. Preload external authority before opening a UOW, including read-only transactions.
+   - Validate the full query with «DecodeQuery» or «ParsePageRequestRaw» before selecting a pagination path.
    - Outbound HTTP: «platform/httpclient» (dial-time SSRF guard, circuit breaker, idempotent retries).
    - HTTP web edge: «transport/http» («NewCORSMiddleware», «NewCSRFProtector», «NewVersionedRouterWithConfig», «TypedQueryEndpoint», «SSEEndpoint», «StreamUploadEndpoint», «StreamDownloadEndpoint»).
    - Paging & DTO ergonomics: «application/paging» («PageRequest», «PageResult[T]», «Config.Normalize», bound cursors «EncodeCursor»/«DecodeCursor», explicit zero-reflection «MapSlice»/«MapPage»), «persistence/database» («DefaultMaxOffset», «WhereBuilder.KeysetAfter», «EntitySelect.After» — never import «application/paging» from «persistence/*»), and «transport/http» («ParsePageRequest», «DecodeQuery[Req]», «TypedQueryEndpoint[Req, Res]», automatic OpenAPI 3.1 DTO schemas on «VersionedRouter»).

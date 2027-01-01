@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -115,7 +116,10 @@ func (h *Handler) authorize(w http.ResponseWriter, r *http.Request, perm string)
 }
 
 func (h *Handler) parseFilter(r *http.Request) (audit.QueryFilter, error) {
-	q := r.URL.Query()
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(q["limit"]) > 1 || len(q["offset"]) > 1 || len(q["cursor"]) > 1 {
+		return audit.QueryFilter{}, fmt.Errorf("invalid query or duplicate paging parameter")
+	}
 	f := audit.QueryFilter{
 		Resource:    q.Get("resource"),
 		Result:      q.Get("result"),

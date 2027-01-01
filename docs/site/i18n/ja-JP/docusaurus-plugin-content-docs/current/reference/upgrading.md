@@ -19,7 +19,7 @@ import TabItem from '@theme/TabItem';
 `v0.12.0-dev` は `v0.11.1` 上に構築され、5 つの柱を追加します：(1) 決定／ルールエンジン（`modules/decisions`・`modules/decisions/cel`・`modules/decisions/stateful`・`modules/decisions/ai`・`modules/workflow/cel`）；(2) WebAuthn/Passkeys（`modules/identity/webauthn`）および SCIM 2.0（`modules/scim`）；(3) 並べ替え可能 `config.Builder`・マルチソース `SecretStore`・純 Go `kernel/config/oskeyring`；(4) 動的・外部認可 Mode C（ADR28、`security/scope/external`・`modules/externalcred`・`modules/decisions/policy`）；(5) 統一ページング契約・Keyset SQL・型安全 Query DTO（ADR29、`application/paging`・`TypedQueryEndpoint`）。既存の `workflow.StepSpec` および `identity.Session` の構造体形状と比較可能性は、独立した `ConditionalDefinitionSpec`／`ConditionalStepSpec`／`ConditionalDefinitionStore` および `SessionAuthenticationStore` 契約により維持されます。**正式な `v0.12.0` タグは未公開のため、本番プロジェクトは引き続き `@v0.11.1` に固定してください。**
 :::
 
-1. **追加型マイグレーション（`4970001`–`4970006` および `4980001`–`4980002`、有効化モジュールのみ適用）**：
+1. **追加型マイグレーション（`4970001`–`4970006` および `4980001`–`4980003`、有効化モジュールのみ適用）**：
    - `4970001_decisions.sql`（`modules/decisions/database`、3 エンジン）
    - `4970002_decisions_cel.sql`（`modules/decisions/cel/database`、3 エンジン）
    - `4970003_decisions_stateful.sql`（`modules/decisions/stateful/database`、3 エンジン）
@@ -28,11 +28,12 @@ import TabItem from '@theme/TabItem';
    - `4970006_identity_session_webauthn.sql`（`modules/identity/database`、3 エンジン；認証方式の証跡を同一トランザクションで保存する `session_authentications` テーブルを追加）
    - `4980001_policy_role_templates.sql`（`security/policy/database`、3 エンジン；3 層ロールテンプレート上書き）
    - `4980002_externalcred.sql`（`modules/externalcred/database`、3 エンジン；`id_token` 不要 S256 PKCE OAuth2 とマシン資格情報ストア）
+   - `4980003_oauth_generations.sql` を適用してから全レプリカを同時に更新し、保留中の認可をやり直してください。独自の PKCE ストアには `OAuthFlowStore` が必要です。アカウントの資格情報の失効、接続の変更、同一 ID での再作成により既存のコールバックは無効になります。コード交換前と保存時に世代を照合します。`expires_in` は省略するか、表現可能な正の整数秒を指定してください。
 2. **並べ替え可能設定・マルチソースシークレット・`oskeyring`**：
    - 後方互換の 5 層 `config.NewLoader`（`defaults < file < secrets < environment < cli`）を維持し、並べ替え可能な `config.Builder` と `app.WithConfigBuilder`（`app.Sources` とは排他）を追加しました。
    - 純標準ライブラリ `SecretStore` 群（`MapStore`・`ChainStore`・`RouterStore`・`DirStore`・`UserSecretsStore`・`KeyPerFileProvider`）および純 Go／CGO ゼロの `kernel/config/oskeyring`（Windows 上限 2560 bytes、ヘッドレス Linux では `ErrUnavailable`）を [`pangolin secrets`](cli-secrets.md) とともに提供します。詳細は [設定 Builder とマルチソースシークレット](../fundamentals/secrets.md) を参照してください。
 3. **動的・外部認可（Mode C、ADR28）**：
-   - `security/scope/external`（UOW 外でプリフェッチして HMAC-SHA256 で `ScopeBinding.AuthorityRevision` に署名、`ForbidFetchInWriteTx = true`）、`policy.RoleResolver`／`RuleEvaluator`／`BatchRuleEvaluator`／`RoleTemplateStore`、`modules/externalcred`（`keyring.PurposeExternalCred`）、および `modules/decisions/policy`（`RestrictOnly: true`、`Undetermined` は fail-closed）を追加しました。
+   - `security/scope/external`（UOW 外でプリフェッチして HMAC-SHA256 で `ScopeBinding.AuthorityRevision` に署名、UOW 内での再取得は禁止）、`policy.RoleResolver`／`RuleEvaluator`／`BatchRuleEvaluator`／`RoleTemplateStore`、`modules/externalcred`（`keyring.PurposeExternalCred`）、および `modules/decisions/policy`（`RestrictOnly: true`、`Undetermined` は fail-closed）を追加しました。
    - CLI に `pangolin module add <name> --preset scope --kind <KIND> --parent <PARENT> --authority external` を追加しました。`pangolin check` と `pangolin doctor` は非ブロッキングの `archguard.CheckAuthzDesign` を実行します（`pangolin.json` の `"strictAuthzDesign": true` で厳格化可能）。詳細は [動的・外部認可](../security/dynamic-and-external-authorization.md) を参照してください。
 4. **統一ページング契約と型安全 Query DTO（ADR29）**：
    - 純標準ライブラリの `application/paging`（`PAGING_CONTRACT_PURITY` 検査）、`persistence/database` の `WhereBuilder.KeysetAfter`／`EntitySelect.After`（`PERSISTENCE_NO_APPLICATION_IMPORT` 検査）、`transport/http` の `DecodeQuery`／`TypedQueryEndpoint`（`AUTHZ_ENDPOINT_REQUIRES_POLICY` 対象）、および `VersionedRouter` の OpenAPI 3.1 DTO スキーマ自動生成を追加しました。

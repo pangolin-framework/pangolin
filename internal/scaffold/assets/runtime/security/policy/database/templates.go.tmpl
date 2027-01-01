@@ -22,7 +22,10 @@ func (s *Store) roleTemplateGrantsTable() string {
 
 // CreateRoleTemplate persists a new scope-kind role template starting at Version 1.
 func (s *Store) CreateRoleTemplate(ctx context.Context, tpl policy.RoleTemplate) (policy.RoleTemplate, error) {
-	if s == nil || s.DB == nil || ctx == nil {
+	if err := policy.CheckTemplateAccess(ctx, tpl.TenantID, true); err != nil {
+		return policy.RoleTemplate{}, err
+	}
+	if s == nil || s.DB == nil {
 		return policy.RoleTemplate{}, policy.ErrInvalid
 	}
 	if err := policy.ValidateRoleTemplate(tpl); err != nil {
@@ -59,7 +62,10 @@ func (s *Store) CreateRoleTemplate(ctx context.Context, tpl policy.RoleTemplate)
 
 // UpdateRoleTemplate updates a role template using optimistic concurrency control.
 func (s *Store) UpdateRoleTemplate(ctx context.Context, tpl policy.RoleTemplate, expectedVersion int64) (policy.RoleTemplate, error) {
-	if s == nil || s.DB == nil || ctx == nil || expectedVersion <= 0 {
+	if err := policy.CheckTemplateAccess(ctx, tpl.TenantID, true); err != nil {
+		return policy.RoleTemplate{}, err
+	}
+	if s == nil || s.DB == nil || expectedVersion <= 0 {
 		return policy.RoleTemplate{}, policy.ErrInvalid
 	}
 	if err := policy.ValidateRoleTemplate(tpl); err != nil {
@@ -117,7 +123,10 @@ func (s *Store) UpdateRoleTemplate(ctx context.Context, tpl policy.RoleTemplate,
 
 // DeleteRoleTemplate removes a non-static role template and its grants atomically.
 func (s *Store) DeleteRoleTemplate(ctx context.Context, tenantID, targetScopeKind, roleID string) error {
-	if s == nil || s.DB == nil || ctx == nil || policy.ValidateTemplateTenant(tenantID) != nil || policy.ValidateScopeKind(targetScopeKind) != nil || strings.TrimSpace(roleID) == "" {
+	if err := policy.CheckTemplateAccess(ctx, tenantID, true); err != nil {
+		return err
+	}
+	if s == nil || s.DB == nil || policy.ValidateTemplateTenant(tenantID) != nil || policy.ValidateScopeKind(targetScopeKind) != nil || strings.TrimSpace(roleID) == "" {
 		return policy.ErrInvalid
 	}
 	roleID = strings.TrimSpace(roleID)
@@ -154,7 +163,10 @@ func (s *Store) DeleteRoleTemplate(ctx context.Context, tenantID, targetScopeKin
 
 // GetRoleTemplate retrieves one role template by exact composite key.
 func (s *Store) GetRoleTemplate(ctx context.Context, tenantID, targetScopeKind, roleID string) (policy.RoleTemplate, error) {
-	if s == nil || s.DB == nil || ctx == nil || policy.ValidateTemplateTenant(tenantID) != nil || policy.ValidateScopeKind(targetScopeKind) != nil || strings.TrimSpace(roleID) == "" {
+	if err := policy.CheckTemplateAccess(ctx, tenantID, false); err != nil {
+		return policy.RoleTemplate{}, err
+	}
+	if s == nil || s.DB == nil || policy.ValidateTemplateTenant(tenantID) != nil || policy.ValidateScopeKind(targetScopeKind) != nil || strings.TrimSpace(roleID) == "" {
 		return policy.RoleTemplate{}, policy.ErrInvalid
 	}
 	roleID = strings.TrimSpace(roleID)
@@ -204,7 +216,10 @@ func (s *Store) getRoleTemplateWith(ctx context.Context, exec queryExec, tenantI
 
 // ListRoleTemplates lists role templates for (tenantID, targetScopeKind).
 func (s *Store) ListRoleTemplates(ctx context.Context, tenantID, targetScopeKind string) ([]policy.RoleTemplate, error) {
-	if s == nil || s.DB == nil || ctx == nil || policy.ValidateTemplateTenant(tenantID) != nil || policy.ValidateScopeKind(targetScopeKind) != nil {
+	if err := policy.CheckTemplateAccess(ctx, tenantID, false); err != nil {
+		return nil, err
+	}
+	if s == nil || s.DB == nil || policy.ValidateTemplateTenant(tenantID) != nil || policy.ValidateScopeKind(targetScopeKind) != nil {
 		return nil, policy.ErrInvalid
 	}
 	return scopedRead(ctx, s, func(exec queryExec) ([]policy.RoleTemplate, error) {
@@ -255,7 +270,10 @@ func (s *Store) ListRoleTemplates(ctx context.Context, tenantID, targetScopeKind
 
 // SetTemplateGrant inserts, updates, or deletes (when Decision == Abstain) a grant on a role template.
 func (s *Store) SetTemplateGrant(ctx context.Context, g policy.RoleTemplateGrant) error {
-	if s == nil || s.DB == nil || ctx == nil {
+	if err := policy.CheckTemplateAccess(ctx, g.TenantID, true); err != nil {
+		return err
+	}
+	if s == nil || s.DB == nil {
 		return policy.ErrInvalid
 	}
 	if err := policy.ValidateRoleTemplateGrant(g); err != nil {
@@ -297,7 +315,10 @@ func (s *Store) SetTemplateGrant(ctx context.Context, g policy.RoleTemplateGrant
 
 // ListTemplateGrants lists grants for (tenantID, targetScopeKind) and optional roleID.
 func (s *Store) ListTemplateGrants(ctx context.Context, tenantID, targetScopeKind, roleID string) ([]policy.RoleTemplateGrant, error) {
-	if s == nil || s.DB == nil || ctx == nil || policy.ValidateTemplateTenant(tenantID) != nil || policy.ValidateScopeKind(targetScopeKind) != nil {
+	if err := policy.CheckTemplateAccess(ctx, tenantID, false); err != nil {
+		return nil, err
+	}
+	if s == nil || s.DB == nil || policy.ValidateTemplateTenant(tenantID) != nil || policy.ValidateScopeKind(targetScopeKind) != nil {
 		return nil, policy.ErrInvalid
 	}
 	roleID = strings.TrimSpace(roleID)
@@ -351,7 +372,10 @@ func (s *Store) ListTemplateGrants(ctx context.Context, tenantID, targetScopeKin
 // roleIDs, permission), merging tenant template overrides over system defaults
 // (tenant_id = "") per roleID.
 func (s *Store) SnapshotTemplateRules(ctx context.Context, tenantID, targetScopeKind string, roleIDs []string, permission string) (map[string]policy.Decision, error) {
-	if s == nil || s.DB == nil || ctx == nil || policy.ValidateTemplateTenant(tenantID) != nil || policy.ValidateScopeKind(targetScopeKind) != nil || strings.TrimSpace(permission) == "" {
+	if err := policy.CheckTemplateAccess(ctx, tenantID, false); err != nil {
+		return nil, err
+	}
+	if s == nil || s.DB == nil || policy.ValidateTemplateTenant(tenantID) != nil || policy.ValidateScopeKind(targetScopeKind) != nil || strings.TrimSpace(permission) == "" {
 		return nil, policy.ErrInvalid
 	}
 	if len(roleIDs) == 0 {

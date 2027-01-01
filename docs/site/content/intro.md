@@ -115,7 +115,7 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
   - 決策與規則引擎：[`modules/decisions`、`cel`、`stateful`、`ai` 與 `modules/workflow/cel`](modules/decisions-and-rules.md)（`4970001`–`4970003`）與[條件分支動態工作流](modules/approvals-and-dynamic-workflow.md)
   - 無密碼與企業目錄：[WebAuthn / Passkeys（`modules/identity/webauthn`，`4970004`、`4970006`）](security/auth-modules/webauthn.md)與 [SCIM 2.0（`modules/scim`，`4970005`）](security/auth-modules/scim.md)
   - 組態與密鑰：[可重排 `config.Builder`、多來源 `SecretStore`、`kernel/config/oskeyring`](fundamentals/secrets.md)與 [`pangolin secrets` CLI](reference/cli-secrets.md)
-  - 動態與外部授權（Mode C / ADR-28）：[`security/scope/external`、`RoleTemplateStore`（`4980001`）、`modules/externalcred`（`4980002`）、`modules/decisions/policy`](security/dynamic-and-external-authorization.md)、`--authority external` 與非阻斷 `CheckAuthzDesign`
+  - 動態與外部授權（Mode C / ADR-28）：[`security/scope/external`、`RoleTemplateStore`（`4980001`）、`modules/externalcred`（`4980002`–`4980003`）、`modules/decisions/policy`](security/dynamic-and-external-authorization.md)、`--authority external` 與非阻斷 `CheckAuthzDesign`
   - 統一分頁與 Query DTO（ADR-29）：[`application/paging`、Keyset SQL、`DecodeQuery`、`TypedQueryEndpoint`、OpenAPI 3.1 自動 DTO Schema 與 5 模組 `Paged*Store`](data/paging-and-dto.md)
 
 > **使用邊界**：公開文件僅介紹目前版本實際可執行並經驗證的功能。導入正式專案前，請務必查閱 **[功能相容性與支援邊界](reference/compatibility.md)** 確認各資料庫與模組的支援範圍。

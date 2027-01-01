@@ -108,7 +108,7 @@ description: panGOlin Framework 五大高頻架構選型矩陣與九大功能域
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/pubkeyauth` | 選用模組 | 是（`database` 子套件，`4900001`–`4910003`） | RFC 10027 公鑰帶外認證（取代 `deviceauth`） |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/accountimport` | 選用模組 | 否 | 離線逐列原子帳號與憑證匯入 |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/scim` | 選用模組 | 是（`4970005`） | RFC 7643/7644 目錄佈建（含 `http` 子套件） |
-| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/externalcred` | 選用模組 | 是（`database` 子套件，`4980002`） | 無 `id_token` S256 PKCE OAuth2、機器憑證與併發鎖刷新 |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/externalcred` | 選用模組 | 是（`database` 子套件，`4980002`–`4980003`） | 無 `id_token` S256 PKCE OAuth2、機器憑證與併發鎖刷新 |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/tenancy` | 核心內建 | 是（`database` 子套件） | Tenant 解析與單租戶預設 |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/distributed` | 核心內建 | 否 | 版本化 `Envelope` |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/local` | 核心內建 | 否 | 進程內交易事件 |

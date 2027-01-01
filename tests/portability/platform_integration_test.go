@@ -175,6 +175,7 @@ DROP SCHEMA IF EXISTS pangolin CASCADE;`
 		defer db.Close()
 
 		tables := []string{
+			"pangolin_externalcred_oauth_generations",
 			"pangolin_externalcred_principal_tokens",
 			"pangolin_externalcred_connections",
 			"pangolin_scim_group_members",

@@ -115,7 +115,7 @@ description: Go エンジニア向けのモジュラーアプリケーション�
   - 決定・ルールエンジン：[`modules/decisions`・`cel`・`stateful`・`ai` および `modules/workflow/cel`](modules/decisions-and-rules.md)（`4970001`–`4970003`）と[条件分岐付き動的ワークフロー](modules/approvals-and-dynamic-workflow.md)
   - パスワードレスとディレクトリ：[WebAuthn / Passkeys（`modules/identity/webauthn`・`4970004`・`4970006`）](security/auth-modules/webauthn.md)と [SCIM 2.0（`modules/scim`・`4970005`）](security/auth-modules/scim.md)
   - 設定とシークレット：[並べ替え可能な `config.Builder`・マルチソース `SecretStore`・`kernel/config/oskeyring`](fundamentals/secrets.md)と [`pangolin secrets` CLI](reference/cli-secrets.md)
-  - 動的・外部認可（Mode C / ADR-28）：[`security/scope/external`・`RoleTemplateStore`（`4980001`）・`modules/externalcred`（`4980002`）・`modules/decisions/policy`](security/dynamic-and-external-authorization.md)・`--authority external`・非ブロック `CheckAuthzDesign`
+  - 動的・外部認可（Mode C / ADR-28）：[`security/scope/external`・`RoleTemplateStore`（`4980001`）・`modules/externalcred`（`4980002`–`4980003`）・`modules/decisions/policy`](security/dynamic-and-external-authorization.md)・`--authority external`・非ブロック `CheckAuthzDesign`
   - 統一ページングと Query DTO（ADR-29）：[`application/paging`・Keyset SQL・`DecodeQuery`・`TypedQueryEndpoint`・OpenAPI 3.1 自動 DTO スキーマ・5 モジュール `Paged*Store`](data/paging-and-dto.md)
 
 > **利用境界**：公開ドキュメントでは現バージョンで実際に動作し検証済みの機能のみを案内しています。本番プロジェクトへ導入する前に、必ず **[機能互換性とサポート境界](reference/compatibility.md)** で各データベースやモジュールの対応範囲をご確認ください。

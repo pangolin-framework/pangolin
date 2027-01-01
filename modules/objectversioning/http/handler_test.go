@@ -188,6 +188,8 @@ func TestObjectVersioningHTTPHandler(t *testing.T) {
 		{"POST", "/object-versions/versions/missing/pins/h1", nil, http.StatusNotFound},
 		{"POST", "/object-versions/doc/d1/commit", []byte(`{"state":null}`), http.StatusBadRequest},
 		{"POST", "/object-versions/doc/d1/publish", []byte(`{"state":null}`), http.StatusBadRequest},
+		{"GET", "/object-versions/doc/d1?limit=1&cursor=%zz", nil, http.StatusBadRequest},
+		{"GET", "/object-versions/doc/d1?limit=2&limit=3", nil, http.StatusBadRequest},
 		{"GET", "/object-versions/doc/d1?limit=0", nil, http.StatusBadRequest},
 		{"GET", "/object-versions/doc/d1?limit=abc", nil, http.StatusBadRequest},
 		{"GET", "/object-versions/doc/d1?offset=-1", nil, http.StatusBadRequest},

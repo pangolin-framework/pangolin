@@ -30,3 +30,5 @@ go test -count=1 -race ./application/paging
 go test -fuzz=FuzzPagingCursorAndSortExpr -fuzztime=2s ./application/paging
 go test -run=^$ -bench=. -benchtime=1x ./application/paging
 ```
+
+`SlicePage` bounds the fetch by the number of remaining items before adding the offset, including when `MaxLimit` is `math.MaxInt`. See `TestSlicePageMaxLimitWithOffset`.

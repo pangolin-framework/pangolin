@@ -1,5 +1,5 @@
 // Package database provides the SQL persistence adapter and 3-database
-// migrations (4980002_externalcred.sql) for modules/externalcred.
+// migrations (4980002–4980003) for modules/externalcred.
 package database
 
 import (

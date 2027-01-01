@@ -58,7 +58,7 @@ func SlicePage[T any](all []T, n NormalizedRequest, after func(T) bool, nextCurs
 		}
 	case n.Offset > 0:
 		if n.Offset < len(all) {
-			end := min(len(all), n.Offset+n.FetchLimit())
+			end := n.Offset + min(len(all)-n.Offset, n.FetchLimit())
 			candidate = all[n.Offset:end]
 		}
 	default:

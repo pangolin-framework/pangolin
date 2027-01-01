@@ -108,7 +108,7 @@ description: panGOlin Framework の 5 大選定マトリクスと 9 ドメイン
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/pubkeyauth` | 任意モジュール | あり（`database` サブパッケージ、`4900001`–`4910003`） | RFC 10027 公開鍵アウトオブバンド認証（`deviceauth` 後継） |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/accountimport` | 任意モジュール | なし | オフライン行単位原子的アカウント・資格情報インポート |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/scim` | 任意モジュール | あり（`4970005`） | RFC 7643/7644 プロビジョニング（`http` 含む） |
-| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/externalcred` | 任意モジュール | あり（`database` サブパッケージ、`4980002`） | `id_token` 不要 S256 PKCE OAuth2・マシントークン・ロックリフレッシュ |
+| **Security & Tenancy** | `github.com/pangolin-framework/pangolin/modules/externalcred` | 任意モジュール | あり（`database` サブパッケージ、`4980002`–`4980003`） | `id_token` 不要 S256 PKCE OAuth2・マシントークン・ロックリフレッシュ |
 | **Security & Tenancy** | `github.com/pangolin-framework/pangolin/tenancy` | コア内蔵 | あり（`database` サブパッケージ） | テナント解決・単一テナント既定 |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/distributed` | コア内蔵 | なし | バージョン付き `Envelope` |
 | **Events & Realtime** | `github.com/pangolin-framework/pangolin/events/local` | コア内蔵 | なし | プロセス内イベント |

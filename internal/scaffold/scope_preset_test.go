@@ -76,6 +76,12 @@ func TestExternalRegistryWithOrganization(t *testing.T) {
 
 func checkGeneratedExternalRegistry(t *testing.T, dir string, org bool) {
 	t.Helper()
+	for _, engine := range []string{"postgres", "mysql", "sqlite"} {
+		path := filepath.Join(dir, "framework", "modules", "externalcred", "database", "migrations_"+engine, "4980003_oauth_generations.sql")
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("generated credential migration: %v", err)
+		}
+	}
 	// Construct the actual registry without starting database or event clients.
 	factory := `package foundation
 

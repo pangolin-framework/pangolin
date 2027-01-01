@@ -13,6 +13,10 @@ import (
 )
 
 type connKey struct{ tenantID, connectionID string }
+type principalKey struct {
+	tenantID  string
+	principal scope.PrincipalRef
+}
 type tokKey struct {
 	tenantID, connectionID string
 	principalKind          string
@@ -22,18 +26,22 @@ type tokKey struct {
 // MemoryStore is an in-process thread-safe Store implementation with optimistic
 // version checks for tests and embedded deployments.
 type MemoryStore struct {
-	mu    sync.RWMutex
-	conns map[connKey]Connection
-	toks  map[tokKey]PrincipalToken
-	clk   clock.Clock
+	mu                    sync.RWMutex
+	conns                 map[connKey]Connection
+	connectionGenerations map[connKey]int64
+	principalGenerations  map[principalKey]int64
+	toks                  map[tokKey]PrincipalToken
+	clk                   clock.Clock
 }
 
 // NewMemoryStore creates a new MemoryStore using clk (or clock.System).
 func NewMemoryStore(clk clock.Clock) *MemoryStore {
 	return &MemoryStore{
-		conns: make(map[connKey]Connection),
-		toks:  make(map[tokKey]PrincipalToken),
-		clk:   clock.Effective(clk),
+		conns:                 make(map[connKey]Connection),
+		connectionGenerations: make(map[connKey]int64),
+		principalGenerations:  make(map[principalKey]int64),
+		toks:                  make(map[tokKey]PrincipalToken),
+		clk:                   clock.Effective(clk),
 	}
 }
 
@@ -163,6 +171,7 @@ func (m *MemoryStore) DeleteConnection(ctx context.Context, tenantID, connection
 		}
 	}
 	delete(m.conns, k)
+	m.connectionGenerations[k]++
 	return nil
 }
 
@@ -182,7 +191,35 @@ func (m *MemoryStore) GetPrincipalToken(ctx context.Context, tenantID, connectio
 	return cloneTok(t), nil
 }
 
+func (m *MemoryStore) revisionLocked(k connKey, principal scope.PrincipalRef) OAuthRevision {
+	return OAuthRevision{ConnectionVersion: m.conns[k].Version, ConnectionGeneration: m.connectionGenerations[k], PrincipalGeneration: m.principalGenerations[principalKey{k.tenantID, principal}]}
+}
+
+func (m *MemoryStore) OAuthRevision(ctx context.Context, tenantID, connectionID string, principal scope.PrincipalRef) (OAuthRevision, error) {
+	if ctx == nil || !validID(tenantID) || !validID(connectionID) || !validPrincipal(principal) {
+		return OAuthRevision{}, ErrInvalid
+	}
+	if err := checkStoreContext(ctx, tenantID); err != nil {
+		return OAuthRevision{}, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	k := connKey{tenantID, connectionID}
+	if _, ok := m.conns[k]; !ok {
+		return OAuthRevision{}, ErrNotFound
+	}
+	return m.revisionLocked(k, principal), nil
+}
+
+func (m *MemoryStore) BindOAuthToken(ctx context.Context, tok PrincipalToken, expected OAuthRevision) (PrincipalToken, error) {
+	return m.upsertPrincipalToken(ctx, tok, &expected)
+}
+
 func (m *MemoryStore) UpsertPrincipalToken(ctx context.Context, tok PrincipalToken) (PrincipalToken, error) {
+	return m.upsertPrincipalToken(ctx, tok, nil)
+}
+
+func (m *MemoryStore) upsertPrincipalToken(ctx context.Context, tok PrincipalToken, expected *OAuthRevision) (PrincipalToken, error) {
 	if ctx == nil {
 		return PrincipalToken{}, ErrInvalid
 	}
@@ -200,7 +237,11 @@ func (m *MemoryStore) UpsertPrincipalToken(ctx context.Context, tok PrincipalTok
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.conns[connKey{tok.TenantID, tok.ConnectionID}]; !ok {
+	ck := connKey{tok.TenantID, tok.ConnectionID}
+	if expected != nil && (expected.ConnectionVersion <= 0 || m.revisionLocked(ck, tok.Principal) != *expected) {
+		return PrincipalToken{}, ErrOAuthState
+	}
+	if _, ok := m.conns[ck]; !ok {
 		return PrincipalToken{}, ErrNotFound
 	}
 	k := tokKey{tok.TenantID, tok.ConnectionID, tok.Principal.Kind, tok.Principal.ID}
@@ -282,6 +323,7 @@ func (m *MemoryStore) RevokeAllPrincipalTokens(ctx context.Context, tenantID str
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.principalGenerations[principalKey{tenantID, principal}]++
 	now := m.now()
 	for k, cur := range m.toks {
 		if k.tenantID == tenantID && k.principalKind == principal.Kind && k.principalID == principal.ID {
