@@ -33,6 +33,12 @@ panGOlin 既有授權架構以封閉四層 `ProviderKind`（`user` / `role` / `t
 6. **比照 ADR24 新增非阻斷 `archguard.CheckAuthzDesign`**：
    - 規則 `AUTHZ_CUSTOM_SCOPE_AUTHORIZE_ADVISORY` 整合至 `pangolin check` / `pangolin doctor` `[ADVISORY]` 輸出，預設退出碼為 `0`、不進 `archguard.Check` 阻斷式 `Violation`、不觸發 `DIRECTIVE_BUDGET_LOCK`；`pangolin.json` 預留選配 `strictAuthzDesign: false`。
 
+## 授權與兌碼邊界
+
+外部 provider 對非自身 kind 的動態評估不提供角色或決策。L2 命中不能寫入准入使用的請求快照。「最後退路」須注入有效的 `RestrictionChecker`，匿名回呼也須受此檢查，明確拒絕的快照不交給回呼。
+
+`StartOAuth2` 將 verifier 留在伺服器端。`CompleteOAuth2` 在送出請求前按 nonce 一次性取用。多副本共用 `StateSigningKey` 和可原子取用的 `Config.StateStore`。兌碼、刷新和交換機器憑證均須在 UOW 外執行。SQL store 只在沒有 UOW 時允許獨立存取，也會拒絕與綁定租戶不符的操作。
+
 ## 後果
 
 - 根 `go.mod` 維持零新增第三方依賴、100% 零 CGO。

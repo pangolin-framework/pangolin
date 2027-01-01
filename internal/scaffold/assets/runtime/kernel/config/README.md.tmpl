@@ -36,3 +36,5 @@ uow.max_nested_depth 與 uow.max_nested_count 可省略，明示時只接受正�
   - `DirStore`（`os.OpenRoot` 支援 Docker/K8s Secret 掛載目錄，防穿越／限大小／預設去尾換行）
   - `UserSecretsStore`（跨平台家目錄 `0600` JSON 檔，原子暫存檔置換，拒絕 symlink 與損毀 JSON）
 - **純 Go OS Keyring**：見 [oskeyring/README.md](oskeyring/README.md)。
+
+使用 `SetCaseInsensitive(true)` 時，若同一個 provider 同時回傳 `Host` 與 `HOST`，`Build` 會回傳 `ErrInvalidSource`。不同 provider 之間仍由後加入的值覆寫先前的值。預設區分大小寫。

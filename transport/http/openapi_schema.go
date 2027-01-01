@@ -43,7 +43,7 @@ func isEmptyStructType(t reflect.Type) bool {
 	if t == nil {
 		return true
 	}
-	for t.Kind() == reflect.Ptr {
+	for t.Kind() == reflect.Ptr && t.Name() == "" {
 		t = t.Elem()
 	}
 	return t.Kind() == reflect.Struct && t.NumField() == 0

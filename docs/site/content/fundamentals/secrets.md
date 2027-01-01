@@ -47,6 +47,7 @@ defaults < file < secrets < environment < cli
 - 常用方法：`Add`、`AddSource`、`AddRules`、`Insert`、`Remove`、`Clear`、`Sources`、`SetCaseInsensitive`、`Clone`、`Build`。
 - 內建 Provider：`StaticProvider`、`SourceToProvider`、`JSONBytesProvider`、`JSONFileProvider`、`EnvProvider`、`EnvSliceProvider`、`KeyPerFileProvider`、`SecretProvider`、`SecretFileProvider`。
 - 大小寫比對：預設區分大小寫（與 `NewLoader` 一致）；呼叫 `SetCaseInsensitive(true)` 可切換為不分大小寫合併與查詢（比照 ASP.NET Core）。
+- 使用 `SetCaseInsensitive(true)` 時，若同一個 provider 同時回傳 `Host` 與 `HOST`，`Build` 會回傳 `ErrInvalidSource`。不同 provider 之間仍由後加入的值覆寫先前的值。預設區分大小寫。
 
 不同環境的典型排列方式：
 

@@ -173,6 +173,8 @@ envSrc, err := config.EnvSourceFromOS(config.EnvOptions{
 - **多來源 Secrets**：透過 `config.ParseSecretMapJSON` 解析只含參照（絕不含明文）的 JSON/JSONC 映射檔，再搭配純標準庫 `MapStore`、`ChainStore`、`RouterStore`、`DirStore`、`UserSecretsStore` 與純 Go 零 CGO 的 `kernel/config/oskeyring`。
 - **完整教學與 CLI**：請閱讀 **[可重排組態與多來源密鑰（Secrets）](secrets.md)** 與 **[本機開發密鑰：`pangolin secrets`](../reference/cli-secrets.md)**。
 
+使用 `SetCaseInsensitive(true)` 時，若同一個 provider 同時回傳 `Host` 與 `HOST`，`Build` 會回傳 `ErrInvalidSource`。不同 provider 之間仍由後加入的值覆寫先前的值。預設區分大小寫。
+
 ## 下一步
 
 接著閱讀 **[應用啟動與停止](application-startup.mdx)**，看多個模組如何按相依順序啟動，以及服務在處理請求時如何做到零資料遺失的優雅停機（Quiesce & Drain）。

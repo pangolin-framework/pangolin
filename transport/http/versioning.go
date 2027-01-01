@@ -921,6 +921,14 @@ func (g *VersionGroup) Handle(method, routePath string, handler http.Handler, me
 		}
 	}
 
+	var sm endpointSchemaMeta
+	if !rm.ExcludeFromOpenAPI {
+		var err error
+		sm, err = resolveHandlerSchemaMeta(handler, rm)
+		if err != nil {
+			return err
+		}
+	}
 	ver := cloneAPIVersion(g.version)
 	rmForHandler := cloneRouteMeta(rm)
 	wrapped := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -1000,14 +1008,6 @@ func (g *VersionGroup) Handle(method, routePath string, handler http.Handler, me
 			g.router.baseRoutes[baseKey] = slot
 		}
 		slot.handlers[ver.Name] = wrapped
-	}
-	var sm endpointSchemaMeta
-	if !rm.ExcludeFromOpenAPI {
-		var err error
-		sm, err = resolveHandlerSchemaMeta(handler, rm)
-		if err != nil {
-			return err
-		}
 	}
 	g.router.seenRoutes[key] = true
 	if oaKey != "" {

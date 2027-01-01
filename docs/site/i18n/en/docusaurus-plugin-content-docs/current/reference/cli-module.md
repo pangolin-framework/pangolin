@@ -181,7 +181,7 @@ For Git Forge, Kubernetes, or IAM-backed dynamic scopes, scaffold a Mode C modul
 pangolin module add gitrepo --preset scope --kind git.repo --parent tenant --authority external
 ```
 
-The generated module wires `security/scope/external`, `DefaultRoleTemplates()`, and `*policy.GrantAuthorizer` (zero `AuthorizeFunc`, zero hardcoded rules), leaving only `FetchAuthority` in `authority.go`.
+Both generated profiles register `git.repo`, its parent edge and the kind-specific permissions `git.repo.read`, `git.repo.write` and `git.repo.manage` before sealing the registry. Implement `FetchAuthority` in `authority.go` and seed `DefaultRoleTemplates(tenantID)` and grants for each tenant. No grants are created automatically. The stub returns `scope.ErrAuthorityUnavailable`. Existing projects need the updated foundation `RegisterModuleScopes` hook and registry construction code.
 
 ## Next Steps
 

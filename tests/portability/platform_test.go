@@ -2525,7 +2525,7 @@ func runFullPlatformPortability(t *testing.T, h engineHarness) {
 		testV012ModulesPortability(t, h, dialect, mgr, aliceCtx, idSvc)
 	})
 	t.Run("ExternalAuthzPortability", func(t *testing.T) {
-		testExternalAuthzPortability(t, h, dialect, aliceCtx, alice, polStore, enc)
+		testExternalAuthzPortability(t, h, dialect, mgr, aliceCtx, alice, polStore, enc)
 	})
 	t.Run("CachePortability", func(t *testing.T) {
 		runCachePortabilityChecks(t, h, dialect, mgr, aliceCtx)
@@ -3347,6 +3347,7 @@ func testExternalAuthzPortability(
 	t *testing.T,
 	h engineHarness,
 	dialect dbport.Dialect,
+	mgr uow.UnitOfWorkManager,
 	aliceCtx context.Context,
 	alice scope.PrincipalRef,
 	polStore *policydb.Store,
@@ -3481,6 +3482,20 @@ func testExternalAuthzPortability(
 	createdConn, err := ecSvc.CreateConnection(aliceCtx, connIn)
 	if err != nil || createdConn.Version != 1 {
 		t.Fatalf("[%s] CreateConnection = (%+v, %v)", h.Name, createdConn, err)
+	}
+	var ended context.Context
+	if err := mgr.Within(aliceCtx, uow.Options{Mode: uow.ReadWrite, Transaction: uow.Transactional}, func(tx context.Context) error {
+		ended = context.WithoutCancel(tx)
+		if _, err := ecStore.GetConnection(tx, tenantID+"-other", "gitea-port"); !errors.Is(err, scope.ErrDenied) {
+			t.Errorf("foreign tenant read: %v", err)
+		}
+		_, err := ecStore.GetConnection(tx, tenantID, "gitea-port")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ecStore.DeleteConnection(ended, tenantID, "gitea-port"); !errors.Is(err, uow.ErrClosed) {
+		t.Errorf("expired context: %v", err)
 	}
 	fetchedConn, err := ecStore.GetConnection(aliceCtx, tenantID, "gitea-port")
 	if err != nil || fetchedConn.ClientSecretEnc == "" || strings.Contains(fetchedConn.ClientSecretEnc, "port-client-secret") {

@@ -181,7 +181,7 @@ Generated pricing preset skeleton
 pangolin module add gitrepo --preset scope --kind git.repo --parent tenant --authority external
 ```
 
-產生之模組採 `security/scope/external` + `DefaultRoleTemplates()` + `*policy.GrantAuthorizer`（零 `AuthorizeFunc`、零硬寫規則），僅需實作 `authority.go` 中的 `FetchAuthority`。
+兩種專案設定都會在 registry 封存前註冊 `git.repo`、父層關係和該 kind 專用的 `git.repo.read`、`git.repo.write`、`git.repo.manage`。請實作 `authority.go` 的 `FetchAuthority`，並按租戶寫入 `DefaultRoleTemplates(tenantID)` 與對應授權。預設不授權，未實作的查詢會回傳 `scope.ErrAuthorityUnavailable`。既有專案需先同步 foundation 的 `RegisterModuleScopes` 與 registry 組裝程式。
 
 ## 下一步
 

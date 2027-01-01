@@ -131,7 +131,9 @@ type ProviderConfig struct {
 	Dialect       dbport.Dialect
 
 	// Permissions is the primary pit-of-success authorization target (*policy.GrantAuthorizer).
-	Permissions  policy.PrincipalAuthorizer
+	Permissions policy.PrincipalAuthorizer
+	// Restrictions is required for custom authorization unless Permissions implements it.
+	// It must explicitly support anonymous principals to allow anonymous callbacks.
 	Restrictions policy.RestrictionChecker
 
 	// CustomAuthorizeEscapeHatch is a last-resort override. It requires a

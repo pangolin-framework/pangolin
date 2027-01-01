@@ -21,3 +21,7 @@ Mode C external-authority `scope.ScopeProvider` for infrastructure platforms (Gi
 ```powershell
 go test -count=1 -cover ./security/scope/external/...
 ```
+
+Only a direct fetch can populate the request memo used for live admission. An L2 hit cannot satisfy this check. Dynamic evaluation abstains for another scope kind. Direct binding still rejects it.
+
+Custom authorization requires an explicit `Restrictions` checker or `Permissions` implementing `policy.RestrictionChecker`. Anonymous callbacks require a checker that accepts anonymous principals. A snapshot denial always blocks the callback.

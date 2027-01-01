@@ -137,10 +137,7 @@ func (c CLI) writeExternalScopeModule(target, name string, p Project, scopeKind,
 	if parentKind == "" {
 		parentKind = "tenant"
 	}
-	permPrefix := strings.ReplaceAll(scopeKind, ".", "_")
-	if parts := strings.Split(scopeKind, "."); len(parts) > 0 && parts[0] != "" {
-		permPrefix = parts[0]
-	}
+	permPrefix := scopeKind
 
 	files := map[string]string{
 		"module.go": fmt.Sprintf(`package %s
@@ -174,6 +171,22 @@ func (m *Module) ModuleMetadata() module.Metadata {
 func (m *Module) DependsOn() []module.Ref {
 	return []module.Ref{module.Of[foundation.Module]()}
 }
+
+func init() {
+	foundation.RegisterModulePermissions(
+		policy.PermissionDefinition{Code: PermissionRead, Group: ScopeKind, AllowedScopeKinds: []string{ScopeKind}},
+		policy.PermissionDefinition{Code: PermissionWrite, Group: ScopeKind, Parent: PermissionRead, AllowedScopeKinds: []string{ScopeKind}},
+		policy.PermissionDefinition{Code: PermissionManage, Group: ScopeKind, Parent: PermissionWrite, AllowedScopeKinds: []string{ScopeKind}},
+	)
+	foundation.RegisterModuleScopes(func(rb *scope.RegistryBuilder, id scope.IdentityReader, ga *policy.GrantAuthorizer) error {
+		provider, err := NewExternalProvider(id, ga, nil, nil)
+		if err != nil {
+			return err
+		}
+		return provider.RegisterWithBuilder(rb)
+	})
+}
+
 
 // DefaultRoleTemplates returns starter role templates mapped from external roles
 // (reader, writer, admin). Seed them into policy.RoleTemplateStore at startup.
@@ -258,7 +271,12 @@ import (
 	"github.com/pangolin-framework/pangolin/security/scope"
 	"github.com/pangolin-framework/pangolin/security/scope/external"
 	mod %q
+	"%s/foundation"
 )
+
+// The module fixture declares the configured parent without starting its backend.
+type parentFixture struct{ scope.TenantScopeProvider }
+func (parentFixture) Kinds() []string { return []string{%q} }
 
 func TestExternalScopeModulePitOfSuccess(t *testing.T) {
 	ctx := context.Background()
@@ -281,11 +299,7 @@ func TestExternalScopeModulePitOfSuccess(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	polReg, err := policy.NewRegistry(policy.DefinitionProviderFunc(func(b *policy.DefinitionBuilder) error {
-		b.Add(policy.PermissionDefinition{Code: mod.PermissionRead, Group: "ext", AllowedScopeKinds: []string{mod.ScopeKind}})
-		b.Add(policy.PermissionDefinition{Code: mod.PermissionWrite, Group: "ext", Parent: mod.PermissionRead, AllowedScopeKinds: []string{mod.ScopeKind}})
-		return nil
-	}))
+	polReg, err := foundation.RegisteredPermissionRegistry()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +323,7 @@ func TestExternalScopeModulePitOfSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rb.RegisterKind(scope.KindRegistration{Kind: "tenant", Provider: scope.TenantScopeProvider{Identity: idFn}}); err != nil {
+	if err := rb.Register(parentFixture{scope.TenantScopeProvider{Identity: idFn}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := prov.RegisterWithBuilder(rb); err != nil {
@@ -319,6 +333,8 @@ func TestExternalScopeModulePitOfSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	ga.Ancestry = sreg
 
 	// 1. Dynamic external role resolves through RoleTemplateStore -> Allow.
 	bound, err := sreg.Bind(ctx, ref)
@@ -346,12 +362,14 @@ func TestExternalScopeModulePitOfSuccess(t *testing.T) {
 		t.Fatalf("expected ErrAuthorityUnavailable on 503, got %%v", err)
 	}
 }
-`, name, modulePath+"/modules/"+name),
+`, name, modulePath+"/modules/"+name, modulePath, parentKind),
 
 		"README.md": fmt.Sprintf(`# modules/%s
 
 Mode C external-authority scope module for `+"`%s`"+` (parent: `+"`%s`"+`).
 
+- Foundation registers this kind, its governance parent, and the read/write/manage permissions before sealing each registry. No grants are seeded automatically.
+- Seed role templates and grants per tenant. Return their exact IDs in the authority snapshot.
 - Implement `+"`FetchAuthority`"+` in `+"`authority.go`"+` using `+"`platform/httpclient`"+` and `+"`external.ClassifyUpstreamError`"+`.
 - Do NOT write a custom `+"`ScopeProvider.Authorize`"+` or `+"`AuthorizeFunc`"+`; map external roles to `+"`policy.RoleTemplateStore`"+` templates and let `+"`*policy.GrantAuthorizer`"+` enforce local Deny overrides, parent permissions, and API key delegation ceilings.
 `, name, scopeKind, parentKind),

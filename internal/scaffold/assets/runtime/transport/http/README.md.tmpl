@@ -63,3 +63,5 @@ Challenge／Pending 分別映射 AUTHENTICATION_CHALLENGE_REQUIRED／AUTHENTICAT
 - `ParsePageRequestRaw(r)` 與 `ParsePageRequest(r, cfg)` 嚴格解析 `limit`、`offset`、`cursor` 與 `sort`（支援重複 `?sort=` 與逗號分隔），失敗回傳 400 Problem Details 並包裝 `ErrValidation` 與對應 `paging.Err*`；`WriteError` 直接將 `paging.Err*` 映射為 400。
 - `DecodeQuery[Req](r, opts...)` 與 `TypedQueryEndpoint[Req, Res](ep, handler, opts...)` 支援 `query:"name[,required][,csv]"`、`path:"name[,required]"`、內嵌／命名 `paging.PageRequest`、`time.Time`、`encoding.TextUnmarshaler`、指標與有界切片；預設拒絕未知參數、重複純量參數與非空 body，並自動執行 `Req.Validate()`（失敗回 `422 VALIDATION_FAILED`）。支援 `WithResourcePolicy[Req]` 與 `WithQueryDecodeOptions`。
 - `CommandEndpoint`、`QueryEndpoint`、`TypedQueryEndpoint` 自動附帶型別中繼資料，註冊到 `VersionGroup.Handle` 時透過 `internal/jsonschema.CompileOpenAPIType` 產生 OpenAPI 3.1 `requestBody`、`parameters` 與 success `responses` schema；亦可用 `RouteMeta.{RequestBody,QueryParams,ResponseBody}` 顯式覆寫。未提供 DTO 的既有路由輸出維持不變。
+
+`DecodeQuery` 和 `ParsePageRequestRaw` 遇到無效的百分比編碼或未跳脫的分號時，會拒絕整個查詢並回傳 HTTP 400，即使允許未知參數也一樣。OpenAPI 3.1 將 `[]byte` 表示為 `contentEncoding: base64` 的字串，`[N]byte` 保留固定長度陣列。遞迴指標、切片和 map 會使 schema 編譯失敗。版本路由會在掛載 handler 前完成 schema 驗證，修正後可以用相同路徑重試。

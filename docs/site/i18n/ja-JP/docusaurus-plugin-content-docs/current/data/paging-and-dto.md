@@ -84,6 +84,8 @@ func mapBooksPage[D any, R any](page paging.PageResult[D], fn func(D) R) paging.
   - `platform/features`（`PagedEditionStore`・`ListEditionsPage`、`IN` クエリによる `edition_features` 一括取得）
 - `pangolin module add <name> --preset crud --depends persistence,authorization` は `List<Entity>Query`、`EntityMeta` keyset `ListPage`（`MaxLimit: 101`）、`paging.MapPage`、`GET /<name>`（`TypedQueryEndpoint`）、ページング／リプレイ検証テストを一括生成します。
 
+`DecodeQuery` と `ParsePageRequestRaw` は、未知のパラメーターを許可していても、不正なパーセントエスケープや未エスケープのセミコロンを含むクエリ全体を HTTP 400 で拒否します。OpenAPI 3.1 では `[]byte` を `contentEncoding: base64` の文字列、`[N]byte` を固定長配列として表します。再帰するポインター、スライス、マップはスキーマのコンパイル時に拒否します。バージョン付きルートはハンドラーを公開する前にスキーマを検証するため、修正後に同じパスで再登録できます。
+
 ## 次のステップ
 
 - 複雑なフィルタ条件やクエリビルダーと組み合わせる：**[データフィルタリングとクエリ](data-filtering-and-queries.md)**。

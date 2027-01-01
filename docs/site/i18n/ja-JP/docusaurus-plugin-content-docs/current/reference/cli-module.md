@@ -181,7 +181,7 @@ Git Forge・Kubernetes・IAM などの外部権威から権限を取得する場
 pangolin module add gitrepo --preset scope --kind git.repo --parent tenant --authority external
 ```
 
-生成モジュールは `security/scope/external`・`DefaultRoleTemplates()`・`*policy.GrantAuthorizer` を配線し（`AuthorizeFunc` やルール直書きなし）、`authority.go` の `FetchAuthority` 実装のみを残します。
+両プロファイルでレジストリの確定前に `git.repo`、親との関係、専用の権限 `git.repo.read`、`git.repo.write`、`git.repo.manage` を登録します。`authority.go` の `FetchAuthority` を実装し、テナントごとに `DefaultRoleTemplates(tenantID)` と権限付与を登録してください。自動で権限は付与されません。未実装の場合は `scope.ErrAuthorityUnavailable` を返します。既存プロジェクトには foundation の `RegisterModuleScopes` とレジストリ構築処理の更新が必要です。
 
 ## 次のステップ
 

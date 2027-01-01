@@ -101,7 +101,8 @@ func (b *Builder) Sources() []SourceProvider {
 }
 
 // SetCaseInsensitive enables or disables ordinal case-insensitive key merging
-// and Lookup matching (ASP.NET Core parity). Defaults to false to match NewLoader.
+// and Lookup matching. Build rejects duplicate folded keys within a provider.
+// Defaults to false to match NewLoader.
 func (b *Builder) SetCaseInsensitive(enabled bool) *Builder {
 	b.caseInsensitive = enabled
 	return b
@@ -140,12 +141,21 @@ func (b *Builder) Build(ctx context.Context, extraRules ...Rule) (Reader, error)
 		if err != nil {
 			return nil, fmt.Errorf("configuration source %q: %w", provider.Name(), err)
 		}
+		var seen map[string]bool
+		if b.caseInsensitive {
+			seen = make(map[string]bool, len(values))
+		}
 		for k, v := range values {
 			if strings.TrimSpace(k) == "" {
 				return nil, fmt.Errorf("empty configuration key")
 			}
 			if b.caseInsensitive {
-				merged[ordinalKey(k)] = v
+				key := ordinalKey(k)
+				if seen[key] {
+					return nil, fmt.Errorf("%w: configuration source %q has duplicate key %q", ErrInvalidSource, provider.Name(), key)
+				}
+				seen[key] = true
+				merged[key] = v
 			} else {
 				merged[k] = v
 			}

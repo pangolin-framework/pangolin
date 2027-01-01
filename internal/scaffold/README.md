@@ -29,3 +29,5 @@ v0.1.0 尚未發行時用 bundled runtime 的本機 replace，版本與 SHA-256 
 專案名稱支援小寫字母、數字、底線及連字號（例如規範的 bookstore-org）；模組名稱使用合法 Go package 識別字。生成物驗收直接使用規範的 bookstore／bookstore-org 命令，實際建置含連字號的 module import path。
 
 兩種 Profile 的 Tenant Resolver 使用 security/identity 共同 reader，HTTP／組織控制面使用 AuthenticateCredential／CredentialExtractor Port。預設組裝選 JWT／Bearer；新增登入模組替換應用的可信 Verifier／擷取組裝，不改框架核心。Runtime bundle 同步包含中立 Identity 與各資料存取 Adapter；引擎專用完整 Profile 的支援邊界維持明示，不因 bundle 包含 Driver 就宣稱全部 SQL 已跨引擎移植。
+
+`--preset scope --authority external` 使用 `foundation.RegisterModuleScopes`。兩種專案設定都會在 registry 封存前註冊 `git.repo`、父層關係和該 kind 專用的 `git.repo.read`、`git.repo.write`、`git.repo.manage`。請實作 `authority.go` 的 `FetchAuthority`，並按租戶寫入 `DefaultRoleTemplates(tenantID)` 與對應授權。預設不授權，未實作的查詢會回傳 `scope.ErrAuthorityUnavailable`。既有專案需先同步 foundation 的 `RegisterModuleScopes` 與 registry 組裝程式。

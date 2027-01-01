@@ -50,6 +50,8 @@ panGOlin 既有版本已在 `modules/apikey`、`modules/organization` 與 `persi
 - `internal/scaffold/crud_preset.go`（`--preset crud`）升級產生 `List<Entity>Query`、`EntityMeta.Select(...).OrderBy(...).After(...).Page(...)`、`paging.MapPage`、`GET /<name>`（`TypedQueryEndpoint`）與涵蓋 Offset、Keyset Cursor、前綴篩選及跨租戶 cursor 重放拒絕的 `module_test.go`。
 - `tests/portability/platform_test.go` 新增 `PagingPortability` 子測試，確保跨 PostgreSQL／MySQL／SQLite 行為一致。
 
+`DecodeQuery` 和 `ParsePageRequestRaw` 遇到無效的百分比編碼或未跳脫的分號時，會拒絕整個查詢並回傳 HTTP 400，即使允許未知參數也一樣。OpenAPI 3.1 將 `[]byte` 表示為 `contentEncoding: base64` 的字串，`[N]byte` 保留固定長度陣列。遞迴指標、切片和 map 會使 schema 編譯失敗。版本路由會在掛載 handler 前完成 schema 驗證，修正後可以用相同路徑重試。
+
 ## 品質標準與後續
 
 - 新增 `FuzzPagingCursorAndSortExpr`、`FuzzDecodeQueryAndParsePageRequest`、對抗式負向測試、併發測試與 `application/paging` benchmark 並登錄於 `tests/quality/standard.json`。

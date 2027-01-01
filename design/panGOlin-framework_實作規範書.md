@@ -117,7 +117,7 @@ flowchart TB
 |---|---|---|---|
 | `kernel/module` | Module 定義、依賴解析、分階段生命週期 | 依賴循環／缺漏必須阻止啟動 | P0 |
 | `kernel/di` | Provider 註冊與解析、生命週期 | 註冊完成後不可變；禁止隱式覆寫 | P0 |
-| `kernel/config` | 組態載入、驗證及覆寫規則 | 必填組態錯誤須啟動失敗 | P0 |
+| `kernel/config` | 組態載入、驗證及覆寫規則 | 必填組態錯誤或啟用不分大小寫時同一來源內的鍵名衝突須啟動失敗，跨來源仍由後者覆寫 | P0 |
 | `kernel/runtime` | Bootstrap、Start、Ready、Shutdown | 停機不接新流量並反向釋放 | P0 |
 | `application` | Use Case 與 Command/Query 契約 | 不得呼叫具體 Adapter | P0 |
 | `domain` | Entity、Aggregate、Domain Event 基元 | 業務不變條件由 Domain 保證 | P0 |

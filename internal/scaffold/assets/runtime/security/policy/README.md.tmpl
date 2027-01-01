@@ -24,3 +24,5 @@
 ## 分頁列表
 
 `Manager.ListRolesPage(ctx, paging.PageRequest)` 與 `Manager.ListRoleAssignmentsPage(ctx, paging.PageRequest)` 分別依 `(name, role_id)` 與 `(role_id, principal_kind, principal_id, origin)` 提供有界 Offset／Keyset Cursor 分頁，cursor 綁定 scope 與資源類型。`security/policy/database`、`MemoryGrantStore` 與 `CachedGrantStore` 實作選配 `PagedGrantStore` 介面（未實作之自訂 Store 自動 fallback 至 `paging.SlicePage`）。HTTP `GET /roles` 在帶入 `limit`／`offset`／`cursor` 時回傳分頁回應（含 `has_more`／`next_cursor`），無參數時維持既有回應形狀。
+
+動態授權對目標權限和父權限都會檢查系統與租戶的明確拒絕，列舉有效權限時也套用相同規則。 靜態四層的 `Allowed` 判定順序不變。

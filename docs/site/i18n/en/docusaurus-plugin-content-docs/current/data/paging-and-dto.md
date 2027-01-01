@@ -84,6 +84,8 @@ func mapBooksPage[D any, R any](page paging.PageResult[D], fn func(D) R) paging.
   - `platform/features` (`PagedEditionStore`, `ListEditionsPage`, batch-loading `edition_features` via `IN`)
 - `pangolin module add <name> --preset crud --depends persistence,authorization` generates `List<Entity>Query`, `EntityMeta` keyset `ListPage` (`MaxLimit: 101`), `paging.MapPage`, `GET /<name>` (`TypedQueryEndpoint`), and pagination/replay tests.
 
+`DecodeQuery` and `ParsePageRequestRaw` reject the whole query with HTTP 400 for a bad percent escape or an unescaped semicolon, even when unknown parameters are allowed. OpenAPI 3.1 describes `[]byte` as a string with `contentEncoding: base64` and `[N]byte` as a fixed-length array. Recursive pointers, slices and maps fail schema compilation. Versioned routes validate schemas before publishing handlers, so a corrected route can reuse the path.
+
 ## Next Steps
 
 - Combine with filters and complex query builders: **[Data Filtering & Queries](data-filtering-and-queries.md)**.

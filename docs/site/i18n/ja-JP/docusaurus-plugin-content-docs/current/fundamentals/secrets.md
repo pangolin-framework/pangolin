@@ -47,6 +47,7 @@ defaults < file < secrets < environment < cli
 - 主なメソッド：`Add`、`AddSource`、`AddRules`、`Insert`、`Remove`、`Clear`、`Sources`、`SetCaseInsensitive`、`Clone`、`Build`。
 - 組み込み Provider：`StaticProvider`、`SourceToProvider`、`JSONBytesProvider`、`JSONFileProvider`、`EnvProvider`、`EnvSliceProvider`、`KeyPerFileProvider`、`SecretProvider`、`SecretFileProvider`。
 - 大文字小文字の区別：既定では区別します（`NewLoader` と互換）。`SetCaseInsensitive(true)` を呼ぶと ASP.NET Core と同じく大文字小文字を区別しないマージ・検索に切り替わります。
+- `SetCaseInsensitive(true)` の場合、同じプロバイダーが `Host` と `HOST` の両方を返すと、`Build` は `ErrInvalidSource` を返します。異なるプロバイダー間では後から追加した値が優先されます。既定では大文字と小文字を区別します。
 
 代表的な配置パターン：
 

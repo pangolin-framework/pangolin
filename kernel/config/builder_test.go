@@ -259,3 +259,18 @@ func TestBuilderCaseInsensitiveAndProviders(t *testing.T) {
 		t.Fatal("expected error for required missing KeyPerFile dir")
 	}
 }
+
+func TestBuilderRejectsFoldedDuplicatesWithinProvider(t *testing.T) {
+	b := config.NewBuilder().SetCaseInsensitive(true).Add(config.StaticProvider("env", map[string]string{"PORT": "1", "Port": "2"}))
+	if _, err := b.Build(context.Background()); !errors.Is(err, config.ErrInvalidSource) {
+		t.Fatalf("ambiguous keys: %v", err)
+	}
+	b.Clear().Add(config.StaticProvider("defaults", map[string]string{"PORT": "1"}), config.StaticProvider("env", map[string]string{"Port": "2"}))
+	r, err := b.Build(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := r.Lookup("port"); v != "2" {
+		t.Fatalf("override = %q", v)
+	}
+}

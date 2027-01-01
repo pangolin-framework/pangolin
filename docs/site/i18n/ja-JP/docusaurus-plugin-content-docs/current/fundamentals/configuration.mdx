@@ -173,6 +173,8 @@ envSrc, err := config.EnvSourceFromOS(config.EnvOptions{
 - **マルチソース Secrets**: 参照のみを含む JSON/JSONC マップファイルを `config.ParseSecretMapJSON` で解析し、純標準ライブラリの `MapStore`、`ChainStore`、`RouterStore`、`DirStore`、`UserSecretsStore`、および純 Go・CGO ゼロの `kernel/config/oskeyring` と組み合わせます。
 - **詳細ガイドと CLI**: **[並べ替え可能な設定とマルチソース Secrets](secrets.md)** および **[ローカル開発シークレット：`pangolin secrets`](../reference/cli-secrets.md)** を参照してください。
 
+`SetCaseInsensitive(true)` の場合、同じプロバイダーが `Host` と `HOST` の両方を返すと、`Build` は `ErrInvalidSource` を返します。異なるプロバイダー間では後から追加した値が優先されます。既定では大文字と小文字を区別します。
+
 ## 次のステップ
 
 続けて **[アプリケーションの起動と停止](application-startup.mdx)** を読み、複数モジュールがどのように依存順に起動し、リクエスト処理中でもデータ損失ゼロのグレースフルシャットダウン（Quiesce & Drain）を実現するかを確認しましょう。

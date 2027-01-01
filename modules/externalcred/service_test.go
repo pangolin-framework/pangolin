@@ -2,11 +2,14 @@ package externalcred_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,6 +63,7 @@ func TestExternalCredOAuth2PKCEAndConcurrentRefresh(t *testing.T) {
 	clk := clock.NewSentinelFake()
 	alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
 
+	var challenge atomic.Value
 	var refreshCalls atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
@@ -68,7 +72,8 @@ func TestExternalCredOAuth2PKCEAndConcurrentRefresh(t *testing.T) {
 		}
 		switch r.Form.Get("grant_type") {
 		case "authorization_code":
-			if r.Form.Get("code") != "good-code" || r.Form.Get("code_verifier") == "" {
+			sum := sha256.Sum256([]byte(r.Form.Get("code_verifier")))
+			if r.Form.Get("code") != "good-code" || r.Form.Get("code_verifier") == "" || challenge.Load() != base64.RawURLEncoding.EncodeToString(sum[:]) {
 				http.Error(w, "bad code", http.StatusBadRequest)
 				return
 			}
@@ -145,10 +150,29 @@ func TestExternalCredOAuth2PKCEAndConcurrentRefresh(t *testing.T) {
 	if !strings.Contains(start.AuthorizeURL, "code_challenge_method=S256") {
 		t.Fatalf("missing PKCE S256 in authorize URL: %s", start.AuthorizeURL)
 	}
+	u, err := url.Parse(start.AuthorizeURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	challenge.Store(u.Query().Get("code_challenge"))
+	raw, err := base64.RawURLEncoding.DecodeString(strings.Split(u.Query().Get("state"), ".")[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state map[string]any
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := state["v"]; present || u.Query().Has("code_verifier") {
+		t.Error("verifier in front channel")
+	}
 	// Complete OAuth2 without id_token.
 	tok, err := svc.CompleteOAuth2(ctx, start.State, "good-code")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := svc.CompleteOAuth2(ctx, start.State, "good-code"); !errors.Is(err, externalcred.ErrOAuthState) {
+		t.Errorf("reused state: %v", err)
 	}
 	// Verify JSON redaction on AccessToken & PrincipalToken + slog safety.
 	tokJSON, _ := json.Marshal(tok)

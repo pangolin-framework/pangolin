@@ -1,6 +1,8 @@
 package jsonschema
 
 import (
+	"encoding"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
@@ -27,6 +29,11 @@ func compileOpenAPIValue(t reflect.Type, path string, active map[reflect.Type]bo
 	if t == nil {
 		return nil, fmt.Errorf("%w: %s: nil type", ErrUnsupportedType, path)
 	}
+	if active[t] {
+		return nil, fmt.Errorf("%w: %s: recursive type cycle involving %s", ErrUnsupportedType, path, t)
+	}
+	active[t] = true
+	defer delete(active, t)
 	if implementsProvider(t) && t.Kind() != reflect.Ptr {
 		return callProvider(t, path)
 	}
@@ -67,6 +74,13 @@ func compileOpenAPIValue(t reflect.Type, path string, active map[reflect.Type]bo
 	case reflect.Interface:
 		return map[string]any{}, nil
 	case reflect.Slice, reflect.Array:
+		// Match encoding/json's special encoding for byte slices only.
+		if t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 {
+			ptr := reflect.PointerTo(t.Elem())
+			if !ptr.Implements(reflect.TypeFor[json.Marshaler]()) && !ptr.Implements(reflect.TypeFor[encoding.TextMarshaler]()) {
+				return map[string]any{"type": "string", "contentEncoding": "base64"}, nil
+			}
+		}
 		itemSchema, err := compileOpenAPIValue(t.Elem(), path+"[]", active)
 		if err != nil {
 			return nil, err
@@ -93,11 +107,6 @@ func compileOpenAPIValue(t reflect.Type, path string, active map[reflect.Type]bo
 			"additionalProperties": valSchema,
 		}, nil
 	case reflect.Struct:
-		if active[t] {
-			return nil, fmt.Errorf("%w: %s: recursive type cycle involving %s", ErrUnsupportedType, path, t)
-		}
-		active[t] = true
-		defer delete(active, t)
 		return compileOpenAPIStruct(t, path, active)
 	default:
 		return nil, fmt.Errorf("%w: %s: unsupported kind %s (%s)", ErrUnsupportedType, path, t.Kind(), t)

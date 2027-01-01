@@ -10,6 +10,7 @@ import (
 	"github.com/pangolin-framework/pangolin/kernel/clock"
 	"github.com/pangolin-framework/pangolin/modules/externalcred"
 	dbport "github.com/pangolin-framework/pangolin/persistence/database"
+	"github.com/pangolin-framework/pangolin/persistence/uow"
 	"github.com/pangolin-framework/pangolin/security/scope"
 )
 
@@ -53,10 +54,10 @@ type sqlRowsWrap struct {
 	err   func() error
 }
 
-func (r *sqlRowsWrap) Next() bool           { return r.next() }
+func (r *sqlRowsWrap) Next() bool             { return r.next() }
 func (r *sqlRowsWrap) Scan(dest ...any) error { return r.scan(dest...) }
-func (r *sqlRowsWrap) Close()               { r.close() }
-func (r *sqlRowsWrap) Err() error           { return r.err() }
+func (r *sqlRowsWrap) Close()                 { r.close() }
+func (r *sqlRowsWrap) Err() error             { return r.err() }
 
 type uowExec struct{ ex dbport.Executor }
 
@@ -121,8 +122,13 @@ func (r rawExec) query(ctx context.Context, q string, args ...any) (*sqlRowsWrap
 }
 
 func (s *Store) withExec(ctx context.Context, tenantID string, write bool, fn func(execAdapter) error) error {
+	if b, ok := scope.Current(ctx); ok && b.Ref.TenantID != tenantID {
+		return scope.ErrDenied
+	}
 	if ex, err := dbport.Current(ctx); err == nil {
 		return fn(uowExec{ex: ex})
+	} else if !errors.Is(err, uow.ErrRequired) {
+		return err
 	}
 	d := s.Dialect.Effective()
 	if write || (d.Engine == dbport.EnginePostgres && d.EffectiveRLSMode() == dbport.RLSEnforced) {
