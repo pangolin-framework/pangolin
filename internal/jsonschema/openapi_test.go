@@ -24,11 +24,6 @@ type oaPtrEmbed struct {
 	PtrField string `json:"ptr_field"`
 }
 
-type oaDup struct {
-	A string `json:"same"`
-	B string `json:"same"`
-}
-
 type oaBadTag struct {
 	A string `json:"a" jsonschema:"minLength=nope"`
 }
@@ -148,7 +143,11 @@ func TestCompileOpenAPISchemasAndErrors(t *testing.T) {
 	if _, err := CompileOpenAPI[oaBadChan](); !errors.Is(err, ErrUnsupportedType) {
 		t.Fatalf("expected ErrUnsupportedType for chan, got %v", err)
 	}
-	if _, err := CompileOpenAPI[oaDup](); !errors.Is(err, ErrInvalidSchema) {
+	dupType := reflect.StructOf([]reflect.StructField{
+		{Name: "A", Type: reflect.TypeOf(""), Tag: `json:"same"`},
+		{Name: "B", Type: reflect.TypeOf(""), Tag: `json:"same"`},
+	})
+	if _, err := CompileOpenAPIType(dupType); !errors.Is(err, ErrInvalidSchema) {
 		t.Fatalf("expected ErrInvalidSchema for duplicate tag, got %v", err)
 	}
 	if _, err := CompileOpenAPI[oaBadTag](); !errors.Is(err, ErrInvalidSchema) {

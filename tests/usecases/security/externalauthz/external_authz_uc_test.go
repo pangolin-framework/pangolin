@@ -96,6 +96,17 @@ func TestUC_EXT_01_DynamicRoleTemplateMappingAndEffectivePermissions(t *testing.
 			t.Fatalf("expected ErrDenied, got %v", err)
 		}
 	})
+	t.Run("boundary-second-authorize-reuses-request-memo-without-refetch", func(t *testing.T) {
+		if err := sreg.Authorize(bound, "ci.repo.read"); err != nil {
+			t.Fatalf("expected ci.repo.read allowed, got %v", err)
+		}
+		if err := sreg.Authorize(bound, "ci.build.trigger"); err != nil {
+			t.Fatalf("expected ci.build.trigger allowed, got %v", err)
+		}
+		if fetches.Load() != 1 {
+			t.Fatalf("expected request memo reuse with 1 fetch, got %d", fetches.Load())
+		}
+	})
 }
 
 func TestUC_EXT_02_ExternalAllowCannotOverrideLocalDenies(t *testing.T) {
@@ -217,6 +228,35 @@ func TestUC_EXT_03_EscapeHatchRequiresReasonAndEnforcesGuardrails(t *testing.T) 
 			t.Fatalf("local user deny must block escape hatch: %v", err)
 		}
 	})
+	t.Run("happy-escape-hatch-with-reason-allows-permitted-action-when-unrestricted", func(t *testing.T) {
+		prov, err := external.NewProvider(external.ProviderConfig{
+			Kind: "git.repo", Identity: fixedID(alice, "t1"), Clock: clk,
+			CustomAuthorizeReason: "legacy-acl-audit",
+			CustomAuthorizeEscapeHatch: func(_ context.Context, _ external.ExternalSnapshot, perm string) error {
+				if perm == "ci.repo.read" {
+					return nil
+				}
+				return scope.ErrDenied
+			},
+			FetchAuthority: func(_ context.Context, _ scope.PrincipalRef, ref scope.ScopeRef) (external.ExternalSnapshot, error) {
+				return external.ExternalSnapshot{Ref: ref, State: "active"}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sreg, _ := scope.NewRegistry(fixedID(alice, "t1"), prov)
+		bound, err := sreg.Bind(context.Background(), repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sreg.Authorize(bound, "ci.repo.read"); err != nil {
+			t.Fatalf("expected escape hatch to allow ci.repo.read, got %v", err)
+		}
+		if err := sreg.Authorize(bound, "ci.deploy.prod"); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("expected escape hatch to deny ci.deploy.prod, got %v", err)
+		}
+	})
 }
 
 func TestUC_EXT_04_UpstreamOutage503AndNoStaleL2Fallback(t *testing.T) {
@@ -244,6 +284,54 @@ func TestUC_EXT_04_UpstreamOutage503AndNoStaleL2Fallback(t *testing.T) {
 			t.Fatalf("expired L2 + 503 must return ErrAuthorityUnavailable, got %v", err)
 		}
 	})
+	t.Run("happy-fresh-l2-hit-serves-without-upstream-call", func(t *testing.T) {
+		clk := clock.NewSentinelFake()
+		alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+		repo := scope.ScopeRef{TenantID: "t1", Kind: "git.repo", ID: "r-l2-hit"}
+		l2, _ := kcache.NewMemory(64, clk)
+		var down atomic.Bool
+		var fetches atomic.Int64
+		prov, _ := external.NewProvider(external.ProviderConfig{
+			Kind: "git.repo", Identity: fixedID(alice, "t1"), Cache: l2, CacheTTL: 5 * time.Second, Clock: clk,
+			FetchAuthority: func(_ context.Context, _ scope.PrincipalRef, ref scope.ScopeRef) (external.ExternalSnapshot, error) {
+				fetches.Add(1)
+				if down.Load() {
+					return external.ExternalSnapshot{}, external.HTTPStatusError{StatusCode: http.StatusServiceUnavailable}
+				}
+				return external.ExternalSnapshot{Ref: ref, State: "active"}, nil
+			},
+		})
+		if _, err := prov.Resolve(context.Background(), alice, repo); err != nil {
+			t.Fatal(err)
+		}
+		clk.Advance(2 * time.Second)
+		down.Store(true)
+		if _, err := prov.Resolve(context.Background(), alice, repo); err != nil {
+			t.Fatalf("fresh L2 hit must serve without upstream call, got %v", err)
+		}
+		if fetches.Load() != 1 {
+			t.Fatalf("expected 1 fetch on fresh L2 hit, got %d", fetches.Load())
+		}
+	})
+	t.Run("boundary-429-and-network-error-classify-as-authority-unavailable", func(t *testing.T) {
+		clk := clock.NewSentinelFake()
+		alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+		repo := scope.ScopeRef{TenantID: "t1", Kind: "git.repo", ID: "r-429"}
+		for _, ferr := range []error{
+			external.HTTPStatusError{StatusCode: http.StatusTooManyRequests},
+			context.DeadlineExceeded,
+		} {
+			prov, _ := external.NewProvider(external.ProviderConfig{
+				Kind: "git.repo", Identity: fixedID(alice, "t1"), Clock: clk,
+				FetchAuthority: func(context.Context, scope.PrincipalRef, scope.ScopeRef) (external.ExternalSnapshot, error) {
+					return external.ExternalSnapshot{}, ferr
+				},
+			})
+			if _, err := prov.Resolve(context.Background(), alice, repo); !errors.Is(err, scope.ErrAuthorityUnavailable) {
+				t.Fatalf("error %v must classify as ErrAuthorityUnavailable, got %v", ferr, err)
+			}
+		}
+	})
 }
 
 func TestUC_EXT_05_Upstream401403404ConvergeToDenied(t *testing.T) {
@@ -260,6 +348,29 @@ func TestUC_EXT_05_Upstream401403404ConvergeToDenied(t *testing.T) {
 			})
 			if _, err := prov.Resolve(context.Background(), alice, repo); !errors.Is(err, scope.ErrDenied) {
 				t.Fatalf("status %d must converge to ErrDenied, got %v", code, err)
+			}
+		}
+	})
+	t.Run("happy-200-active-snapshot-resolves-cleanly", func(t *testing.T) {
+		clk := clock.NewSentinelFake()
+		alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+		repo := scope.ScopeRef{TenantID: "t1", Kind: "git.repo", ID: "r-ok"}
+		prov, _ := external.NewProvider(external.ProviderConfig{
+			Kind: "git.repo", Identity: fixedID(alice, "t1"), Clock: clk,
+			FetchAuthority: func(_ context.Context, _ scope.PrincipalRef, ref scope.ScopeRef) (external.ExternalSnapshot, error) {
+				return external.ExternalSnapshot{Ref: ref, State: "active"}, nil
+			},
+		})
+		binding, err := prov.Resolve(context.Background(), alice, repo)
+		if err != nil || binding.AuthorityRevision == "" {
+			t.Fatalf("expected valid binding with AuthorityRevision, got (%+v, %v)", binding, err)
+		}
+	})
+	t.Run("boundary-401-403-404-errors-are-not-classified-as-unavailable", func(t *testing.T) {
+		for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound} {
+			err := external.ClassifyUpstreamError(code, nil)
+			if !errors.Is(err, scope.ErrDenied) || errors.Is(err, scope.ErrAuthorityUnavailable) {
+				t.Fatalf("status %d classified as %v, want ErrDenied only", code, err)
 			}
 		}
 	})
@@ -306,6 +417,15 @@ func TestUC_EXT_06_FreshnessWindowAndForbidFetchInWriteTx(t *testing.T) {
 		})
 		if !errors.Is(err, scope.ErrAuthorityUnavailable) {
 			t.Fatalf("expected ForbidFetchInWriteTx ErrAuthorityUnavailable, got %v", err)
+		}
+	})
+	t.Run("boundary-expired-freshness-window-refetches-on-live-admit", func(t *testing.T) {
+		clk.Advance(external.DefaultRequestFreshnessWindow + time.Second)
+		if _, err := scope.Admit(scope.WithLiveAuthority(bound)); err != nil {
+			t.Fatal(err)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected refetch after freshness window expired, got %d", calls.Load())
 		}
 	})
 }
@@ -360,6 +480,101 @@ func TestUC_EXT_07_SQLiteRoleTemplatePrecedenceAndTargetScopeValidation(t *testi
 			t.Fatalf("instance grant must override tenant template: %v", err)
 		}
 	})
+	t.Run("negative-invalid-target-scope-kind-rejected", func(t *testing.T) {
+		ctx := context.Background()
+		clk := clock.NewSentinelFake()
+		res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "tpl-neg.db"), MaxOpen: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Pool().Close()
+		d := res.Dialect()
+		mrun, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"permissions": policydb.MigrationsFor(d.Engine)}), 4980001, 5000000)
+		if err := mrun.Apply(ctx, []migration.ModuleMigrations{{Module: "permissions", Directory: "permissions"}}); err != nil {
+			t.Fatal(err)
+		}
+		store, _ := policydb.NewStore(res.Pool(), d)
+		store.Clock = clk
+		reg := ciRegistry(t)
+		alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+		t1 := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+		for _, p := range []string{policy.PermissionPermissionsRead, policy.PermissionPermissionsManage} {
+			_ = store.SetGrant(ctx, policy.Grant{Scope: t1, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(alice), Permission: p, Decision: policy.Allow})
+		}
+		mgr, _ := policy.NewManager(store, reg, nil)
+		tctx, _ := scope.NewTenantResolver(fixedID(alice, "t1")).Bind(ctx, t1)
+		if _, err := mgr.CreateRoleTemplate(tctx, "*", "bad", "Bad", ""); !errors.Is(err, policy.ErrInvalid) {
+			t.Fatalf("wildcard target_scope_kind must fail ErrInvalid, got %v", err)
+		}
+		if _, err := mgr.CreateRoleTemplate(tctx, "", "bad", "Bad", ""); !errors.Is(err, policy.ErrInvalid) {
+			t.Fatalf("empty target_scope_kind must fail ErrInvalid, got %v", err)
+		}
+		if _, err := mgr.CreateRoleTemplate(tctx, "org.organization", "other", "Other", ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.SetTemplateGrant(tctx, "org.organization", "other", "ci.deploy.prod", policy.Allow); !errors.Is(err, policy.ErrInvalid) {
+			t.Fatalf("mismatched permission target_scope_kind must fail ErrInvalid, got %v", err)
+		}
+	})
+	t.Run("boundary-static-system-template-protected-from-delete", func(t *testing.T) {
+		ctx := context.Background()
+		clk := clock.NewSentinelFake()
+		res, err := sqlite.Open(sqlite.Config{Path: filepath.Join(t.TempDir(), "tpl-bnd.db"), MaxOpen: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Pool().Close()
+		d := res.Dialect()
+		mrun, _ := migration.New(res.Pool(), d, migration.JoinFS(map[string]fs.FS{"permissions": policydb.MigrationsFor(d.Engine)}), 4980001, 5000000)
+		if err := mrun.Apply(ctx, []migration.ModuleMigrations{{Module: "permissions", Directory: "permissions"}}); err != nil {
+			t.Fatal(err)
+		}
+		store, _ := policydb.NewStore(res.Pool(), d)
+		store.Clock = clk
+		reg := ciRegistry(t)
+		alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+		t1 := scope.ScopeRef{TenantID: "t1", Kind: "tenant", ID: "t1"}
+		repo := scope.ScopeRef{TenantID: "t1", Kind: "git.repo", ID: "r1"}
+		for _, p := range []string{policy.PermissionPermissionsRead, policy.PermissionPermissionsManage} {
+			_ = store.SetGrant(ctx, policy.Grant{Scope: t1, Provider: policy.ProviderUser, ProviderKey: policy.PrincipalKey(alice), Permission: p, Decision: policy.Allow})
+		}
+		if _, err := store.CreateRoleTemplate(ctx, policy.RoleTemplate{TenantID: "", TargetScopeKind: "git.repo", ID: "static-ro", Name: "Static RO", IsStatic: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.DeleteRoleTemplate(ctx, "", "git.repo", "static-ro"); !errors.Is(err, policy.ErrStaticRole) {
+			t.Fatalf("expected ErrStaticRole deleting static template, got %v", err)
+		}
+		mgr, _ := policy.NewManager(store, reg, nil)
+		tctx, _ := scope.NewTenantResolver(fixedID(alice, "t1")).Bind(ctx, t1)
+		if _, err := store.CreateRoleTemplate(ctx, policy.RoleTemplate{TenantID: "", TargetScopeKind: "git.repo", ID: "tpl-fb", Name: "Fallback"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetTemplateGrant(ctx, policy.RoleTemplateGrant{TenantID: "", TargetScopeKind: "git.repo", RoleID: "tpl-fb", Permission: "ci.repo.read", Decision: policy.Allow}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.CreateRoleTemplate(tctx, "git.repo", "tpl-fb", "Tenant Fallback", ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.SetTemplateGrant(tctx, "git.repo", "tpl-fb", "ci.repo.read", policy.Deny); err != nil {
+			t.Fatal(err)
+		}
+		ga := &policy.GrantAuthorizer{
+			Store:    store,
+			Registry: reg,
+			RoleResolvers: []policy.RoleResolver{policy.RoleResolverFunc(func(context.Context, scope.ScopeRef, scope.PrincipalRef) ([]string, error) {
+				return []string{"tpl-fb"}, nil
+			})},
+		}
+		if err := ga.AuthorizePrincipal(ctx, repo, alice, "ci.repo.read"); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("tenant override must deny before delete, got %v", err)
+		}
+		if err := mgr.DeleteRoleTemplate(tctx, "git.repo", "tpl-fb"); err != nil {
+			t.Fatal(err)
+		}
+		if err := ga.AuthorizePrincipal(ctx, repo, alice, "ci.repo.read"); err != nil {
+			t.Fatalf("expected fallback to system template grant after deleting tenant override, got %v", err)
+		}
+	})
 }
 
 func TestUC_EXT_08_CreatorBoundAPIKeyRevokedWithExternalAuthority(t *testing.T) {
@@ -398,6 +613,15 @@ func TestUC_EXT_08_CreatorBoundAPIKeyRevokedWithExternalAuthority(t *testing.T) 
 		hasAccess.Store(false)
 		if err := identity.CheckDelegation(bound, "ci.build.trigger"); !errors.Is(err, scope.ErrDenied) {
 			t.Fatalf("revoked external membership must break delegation immediately: %v", err)
+		}
+	})
+	t.Run("boundary-unpermitted-action-denied-even-while-active", func(t *testing.T) {
+		hasAccess.Store(true)
+		if err := identity.CheckDelegation(bound, "ci.build.trigger"); err != nil {
+			t.Fatalf("expected active allowed permission to pass, got %v", err)
+		}
+		if err := identity.CheckDelegation(bound, "ci.deploy.prod"); !errors.Is(err, scope.ErrDenied) {
+			t.Fatalf("expected unpermitted action denied even while active, got %v", err)
 		}
 	})
 }
@@ -518,10 +742,77 @@ func TestUC_EXT_10_Concurrent16AccessTokenRefreshSerialized(t *testing.T) {
 			}
 		}
 	})
+	t.Run("negative-upstream-refresh-failure-propagates-error", func(t *testing.T) {
+		ctx := context.Background()
+		clk := clock.NewSentinelFake()
+		alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "upstream down", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		memRing, _ := keyring.NewMemoryStore()
+		ring, _ := keyring.NewManager(memRing, keyring.WithClock(clk))
+		enc, _ := keyring.NewAESGCMEncryptor(ring, true)
+		svc, _ := externalcred.NewService(externalcred.Config{
+			Store: externalcred.NewMemoryStore(clk), Encryptor: enc, Locker: lock.NewMemory(lock.WithClock(clk)), Clock: clk,
+			HTTPClientFactory: func(bool, string) (*http.Client, error) { return srv.Client(), nil },
+		})
+		_, _ = svc.CreateConnection(ctx, externalcred.ConnectionInput{
+			TenantID: "t1", ConnectionID: "git", Name: "Git", AuthType: externalcred.AuthTypeOAuth2PKCE,
+			AuthorizeURL: srv.URL + "/a", TokenURL: srv.URL + "/t", APIBaseURL: srv.URL + "/api",
+			ClientID: "cid", AllowPrivateNet: true, Enabled: true,
+		})
+		exp := clk.Now().UTC().Add(10 * time.Second)
+		_, _ = svc.BindToken(ctx, externalcred.BindTokenInput{
+			TenantID: "t1", ConnectionID: "git", Principal: alice,
+			AccessToken: keyring.NewSecretBytes([]byte("tok-old")), RefreshToken: keyring.NewSecretBytes([]byte("ref-old")),
+			ExpiresAt: &exp,
+		})
+		if _, err := svc.AcquireAccessToken(ctx, "t1", "git", alice); err == nil {
+			t.Fatal("expected upstream 500 refresh failure to propagate error")
+		}
+	})
+	t.Run("boundary-fresh-unexpired-token-avoids-refresh-call", func(t *testing.T) {
+		ctx := context.Background()
+		clk := clock.NewSentinelFake()
+		alice := scope.PrincipalRef{Kind: "user", ID: "alice"}
+		var refreshes atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			refreshes.Add(1)
+			http.Error(w, "unexpected refresh", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		memRing, _ := keyring.NewMemoryStore()
+		ring, _ := keyring.NewManager(memRing, keyring.WithClock(clk))
+		enc, _ := keyring.NewAESGCMEncryptor(ring, true)
+		svc, _ := externalcred.NewService(externalcred.Config{
+			Store: externalcred.NewMemoryStore(clk), Encryptor: enc, Locker: lock.NewMemory(lock.WithClock(clk)), Clock: clk,
+			HTTPClientFactory: func(bool, string) (*http.Client, error) { return srv.Client(), nil },
+		})
+		_, _ = svc.CreateConnection(ctx, externalcred.ConnectionInput{
+			TenantID: "t1", ConnectionID: "git", Name: "Git", AuthType: externalcred.AuthTypeOAuth2PKCE,
+			AuthorizeURL: srv.URL + "/a", TokenURL: srv.URL + "/t", APIBaseURL: srv.URL + "/api",
+			ClientID: "cid", AllowPrivateNet: true, Enabled: true,
+		})
+		exp := clk.Now().UTC().Add(time.Hour)
+		_, _ = svc.BindToken(ctx, externalcred.BindTokenInput{
+			TenantID: "t1", ConnectionID: "git", Principal: alice,
+			AccessToken: keyring.NewSecretBytes([]byte("tok-fresh")), RefreshToken: keyring.NewSecretBytes([]byte("ref-fresh")),
+			ExpiresAt: &exp,
+		})
+		at, err := svc.AcquireAccessToken(ctx, "t1", "git", alice)
+		if err != nil {
+			t.Fatalf("AcquireAccessToken fresh token: %v", err)
+		}
+		if got := string(at.Token.Bytes()); got != "tok-fresh" || refreshes.Load() != 0 {
+			t.Fatalf("token=%q refreshes=%d, want (tok-fresh, 0)", got, refreshes.Load())
+		}
+	})
 }
 
 type ucDecStub struct {
 	undetermined bool
+	effect       string
 }
 
 func (p ucDecStub) Name() string { return "stub" }
@@ -533,7 +824,11 @@ func (p ucDecStub) Evaluate(_ context.Context, req decisions.EvalRequest) decisi
 	if p.undetermined {
 		return decisions.EvalResponse{Undetermined: &decisions.UndeterminedReason{Code: decisions.CodeTimeout, Message: "timeout"}}
 	}
-	raw, _ := json.Marshal(policybridge.OutputDecision{Effect: "allow"})
+	eff := p.effect
+	if eff == "" {
+		eff = "allow"
+	}
+	raw, _ := json.Marshal(policybridge.OutputDecision{Effect: eff})
 	return decisions.EvalResponse{ValueJSON: raw}
 }
 
@@ -560,6 +855,19 @@ func TestUC_EXT_11_DecisionsBridgeRestrictOnlyAndUndeterminedFailClosed(t *testi
 			t.Fatalf("Undetermined must fail closed with ErrAuthorityUnavailable, got %v", err)
 		}
 	})
+	t.Run("boundary-restrict-only-preserves-explicit-deny-and-batch-eval", func(t *testing.T) {
+		svc3, _ := decisions.NewService(decisions.Config{})
+		_ = svc3.RegisterProvider(ucDecStub{effect: "deny"})
+		_ = decisions.RegisterSpec(svc3, spec)
+		eval3, _ := policybridge.NewEvaluator(policybridge.Config{Service: svc3, Spec: spec, RestrictOnly: true})
+		if d, err := eval3.Evaluate(ctx, repo, alice, "ci.repo.read"); err != nil || d != policy.Deny {
+			t.Fatalf("RestrictOnly must preserve Deny, got (%v, %v)", d, err)
+		}
+		batch, err := eval3.EvaluateBatch(ctx, repo, alice, []string{"ci.repo.read", "ci.deploy.prod"})
+		if err != nil || batch["ci.repo.read"] != policy.Deny || batch["ci.deploy.prod"] != policy.Deny {
+			t.Fatalf("EvaluateBatch = (%v, %v), want Deny for both", batch, err)
+		}
+	})
 }
 
 func TestUC_EXT_12_ArchguardAuthzDesignAdvisoryNonBlocking(t *testing.T) {
@@ -583,6 +891,24 @@ func TestUC_EXT_12_ArchguardAuthzDesignAdvisoryNonBlocking(t *testing.T) {
 			if v.Rule == archguard.RuleAuthzCustomScopeAuthorizeAdvisory {
 				t.Fatalf("advisory leaked into blocking violations: %+v", v)
 			}
+		}
+	})
+	t.Run("negative-empty-rootdir-rejected", func(t *testing.T) {
+		if _, err := archguard.CheckAuthzDesign(archguard.AuthzDesignConfig{RootDir: "   "}); err == nil {
+			t.Fatal("expected empty RootDir to return an error")
+		}
+	})
+	t.Run("boundary-clean-module-emits-zero-advisories", func(t *testing.T) {
+		dir := t.TempDir()
+		mod := filepath.Join(dir, "modules", "clean")
+		if err := os.MkdirAll(mod, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/clean\n\ngo 1.24\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(mod, "svc.go"), []byte("package clean\ntype Service struct{}\nfunc (Service) Ping() string { return \"ok\" }\n"), 0o644)
+		rep, err := archguard.CheckAuthzDesign(archguard.AuthzDesignConfig{RootDir: dir})
+		if err != nil || len(rep.Warnings) != 0 {
+			t.Fatalf("expected zero advisories on clean module, got (%+v, %v)", rep, err)
 		}
 	})
 }
