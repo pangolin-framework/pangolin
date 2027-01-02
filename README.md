@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>顯式模組、嚴格交易、可靠事件，經得起高速演進的 Go 單體基座。</strong><br/>
-  保留 Go 的顯式簡潔、拒絕隱式魔術。用不可繞過的 DI 可見性、工作單元、PostgreSQL RLS 與 Outbox/Inbox，讓人寫得順手、AI 也寫不歪。
+  保留 Go 的顯式簡潔、拒絕隱式魔術。透過 DI 可見性、工作單元、PostgreSQL RLS、Outbox/Inbox 與 archguard 靜態護欄，讓工程師與 AI 代理在架構與資料邊界上不走偏。
 </p>
 
 <p align="center">
@@ -43,7 +43,7 @@
 - **開箱即用的「人、裝置、系統」認證、金鑰庫與 API 治理**：內建可選 `modules/identity`（Argon2id、短效 JWT + 有狀態 Session、Refresh 防重放、TOTP 2FA、受稽核代入）、獨立子模組 `modules/identity/oidc`、`modules/apikey`（建立者權限天花板）、**`modules/pubkeyauth`**（純標準庫 Ed25519 公鑰帶外註冊與挑戰—回應認證，遵循 RFC 10027 Section 6.1.16，取代已作廢之 `modules/deviceauth`）、跨三庫持久化 `security/keyring`、ABP 式權限註冊表與自訂角色、加密與組態鎖定 Settings，以及 `transport/http` 反向代理信任、安全標頭、嵌入式 SPA、單租戶預設與 `VersionedRouter`。
 - **分散式平台服務與企業 SaaS 能力**：`platform/cache`（`Typed[T]`、Batch `GetMany`/`SetMany`、`EphemeralStore` 與 `HostResource`）搭配獨立子模組 `platform/cache/redis`（Lua 原子腳本 + Cluster Hash-Tag）、`platform/lock`（Memory／PG Advisory Lock／Redis Lua + Fencing Token）、`platform/ratelimit`（4 種限流演算法 + 租戶時區日曆窗 + 三維度登入防爆破預扣）、`platform/i18n`（VFS JSON 合併 + DB 動態覆寫 + 租戶時區）、`platform/features` Editions／Plans、`platform/blob`（Local + 獨立子模組 `platform/blob/s3` + 配額與孤兒 GC）、`platform/audit`（SHA-256 Hash-Chain `v2`/`v3`、可插拔雜湊器、`domain.ExtraProperties`、跨三庫索引屬性、Keyset 遊標與歸檔前校驗）、`platform/jobs` 純標準庫 5 欄位 Cron（DST／Misfire／Per-Tenant）、`modules/webhook`（SSRF 防護 + 雙密鑰輪替）與 `modules/sharelink`。
 - **交易一致的可靠事件與即時通訊**：Local Event、有界 Outbox／Inbox（$O(1)$ `queue_counters` 併發容量背壓）、租約 fencing、NATS JetStream、持久化背景工作（`platform/jobs`）、可選 SignalR 即時通訊模組（`modules/realtime`）與模組化資料種子（`persistence/seed`）。
-- **工程護欄與 AI 防禦**：內建靜態架構護欄（`tools/archguard`）防範分層越界、Raw SQL 繞過 UOW、軟刪除逃逸、未定義權限碼（`PERMISSION_UNDEFINED`）、缺失翻譯鍵（`I18N_KEY_MISSING`）、私下繞過 `kernel/clock`（5 條時鐘規則），以及 `EnforceAppArchitecture` AI 鐵籠與 RBAC `isAdmin` 繞過偵測，搭配外部 CLI 裁判 `pangolin check`（含 `archguard_test.go` 反竄改檢查）、[反模式防禦指南](docs/guides/anti-patterns.md)與 4 份 AI 工具規則檔（`AGENTS.md` / `CLAUDE.md` / `.github/copilot-instructions.md` / `.cursor/rules/pangolin.mdc`）。
+- **工程護欄與 AI 防禦**：內建靜態架構護欄（`tools/archguard`）防範分層越界、Raw SQL 繞過 UOW、軟刪除逃逸、未定義權限碼（`PERMISSION_UNDEFINED`）、缺失翻譯鍵（`I18N_KEY_MISSING`）、私下繞過 `kernel/clock`（5 條時鐘規則），以及 `EnforceAppArchitecture` AI 鐵籠與 RBAC `isAdmin` 繞過偵測，搭配外部 CLI 裁判 `pangolin check`（含 `archguard_test.go` 反竄改檢查）、[反模式防禦指南](docs/guides/anti-patterns.md)、4 份 AI 工具規則檔（`AGENTS.md` / `CLAUDE.md` / `.github/copilot-instructions.md` / `.cursor/rules/pangolin.mdc`）與三語系 `llms.txt`／`llms-full.txt` 脈絡索引。
 - **開箱即用的 CLI 工具鏈（`cmd/pangolin`）**：支援 `new`（`tenant-only`／`organization`／`--realtime`／`--postgres-rls=enforced|app_only`）、`module add --preset service|crud|scope`、`migrate reconcile-rls`、`seed`、`check [--json]`、`doctor --live`、`generate openapi` 與安全三路比對的 `upgrade` 工作流。
 - **完整選型索引**：請參閱 [功能與套件選型導覽](docs/site/content/getting-started/capability-catalog.md)（含四大高頻決策矩陣與九大功能域套件清單）。
 

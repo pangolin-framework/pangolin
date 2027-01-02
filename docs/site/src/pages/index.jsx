@@ -9,6 +9,7 @@ export default function Home() {
   const {siteConfig} = useDocusaurusContext();
   const {docsPath, currentLabel, lastVersion} = siteConfig.customFields;
   const versionLabel = lastVersion === 'current' ? currentLabel : `v${lastVersion}`;
+  const llmsPath = `pathname://${siteConfig.baseUrl}llms.txt`;
   const topics = [
     {
       label: translate({id: 'home.topic.modules.label', message: '組裝應用'}),
@@ -31,11 +32,28 @@ export default function Home() {
       path: 'events/integration-events',
       icon: '⇌',
     },
+    {
+      label: translate({id: 'home.topic.guardrails.label', message: '工程護欄與 AI 防禦'}),
+      title: translate({id: 'home.topic.guardrails.title', message: '靜態裁判與 AI 脈絡，把邊界違規擋在提交前。'}),
+      text: translate({id: 'home.topic.guardrails.text', message: '以 tools/archguard、外部裁判 pangolin check（含反竄改與零逃生配額）、內建四份 AI 規則檔與 llms.txt，在「寫→測→修」閉環中守住架構與資料邊界。'}),
+      path: 'reference/archguard-and-anti-patterns',
+      icon: '❖',
+      extraLinks: [
+        {
+          to: `${docsPath}getting-started/capability-catalog/`,
+          label: translate({id: 'home.topic.guardrails.catalogLink', message: '套件選型導覽'}),
+        },
+        {
+          to: llmsPath,
+          label: translate({id: 'home.topic.guardrails.llmsLink', message: 'llms.txt'}),
+        },
+      ],
+    },
   ];
   return (
     <Layout
       title={translate({id: 'home.meta.title', message: '官方文件'})}
-      description={translate({id: 'home.meta.description', message: 'panGOlin Framework 官方文件：以顯式模組、嚴格工作單元交易、PostgreSQL RLS 與 Outbox/Inbox 打造可長期演進的 Go 單體應用。'})}
+      description={translate({id: 'home.meta.description', message: 'panGOlin Framework 官方文件：以顯式模組、嚴格工作單元交易、PostgreSQL RLS、Outbox/Inbox 與 archguard 靜態護欄打造可長期演進的 Go 單體應用。'})}
     >
       <main>
         <section className="pg-hero">
@@ -48,7 +66,7 @@ export default function Home() {
                 <em><Translate id="home.hero.line3">Go 單體基座。</Translate></em>
               </h1>
               <p className="pg-lead">
-                <Translate id="home.hero.lead">保留 Go 的顯式簡潔、拒絕隱式魔術。用不可繞過的 DI 可見性、工作單元、PostgreSQL RLS 與 Outbox/Inbox，讓人寫得順手、AI 也寫不歪。</Translate>
+                <Translate id="home.hero.lead">保留 Go 的顯式簡潔、拒絕隱式魔術。透過 DI 可見性、工作單元、PostgreSQL RLS、Outbox/Inbox 與 archguard 靜態護欄，讓工程師與 AI 代理在架構與資料邊界上不走偏。</Translate>
               </p>
               <div className="pg-actions">
                 <Link className="button button--primary button--lg" to={`${docsPath}getting-started/installation/`}>
@@ -99,7 +117,12 @@ export default function Home() {
                 <div className="pg-topic-label"><span aria-hidden="true">{topic.icon}</span>{topic.label}</div>
                 <h3>{topic.title}</h3>
                 <p>{topic.text}</p>
-                <Link to={`${docsPath}${topic.path}/`}><Translate id="home.topic.readGuide">閱讀教學</Translate></Link>
+                <div className="pg-topic-links">
+                  <Link to={`${docsPath}${topic.path}/`}><Translate id="home.topic.readGuide">閱讀教學</Translate></Link>
+                  {topic.extraLinks?.map(link => (
+                    <Link key={link.to} to={link.to}>{link.label}</Link>
+                  ))}
+                </div>
               </article>
             ))}
           </div>

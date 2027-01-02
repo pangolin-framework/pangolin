@@ -25,6 +25,7 @@ description: Go エンジニア向けのモジュラーアプリケーション�
 | DB 書き込み後に直接メッセージ送信し、「DB はロールバックされたのにイベントだけ送信済み」になる | **Local Event + Outbox / Inbox**：イベントを業務書き込みと同一トランザクションで保存し、バックグラウンド Worker が確実に配信・重複排除 | [イベント形式](events/integration-events.mdx) → [信頼性の高い配信](events/reliable-delivery.md) |
 | 顧客・組織・ユーザー単位で設定やクォータ、キャッシュを切り替えたいが、テナント間汚染が怖い | **階層化 Settings・Features・Scoped Cache**：5〜7 層の継承解決、Feature による権限昇格の禁止、キャッシュキーへの完全な Scope 付与 | [階層化設定と Features](platform/settings.mdx) → [キャッシュ](platform/cache.md) |
 | 新規プロジェクトのたびに数百行の起動ワイヤリングや設定ファイルを手動コピーしている | **pangolin CLI**：認証・DB・テナント分離を備えた独立プロジェクトを一発生成し、モジュール雛形追加や診断もサポート | [CLI で自分の Bookstore を作る](tutorials/generated-bookstore.md) |
+| チーム拡大や AI コーディングエージェント活用に伴うアーキテクチャ逸脱、UOW／権限の迂回、シャドーパッケージ乱立 | **静的アーキテクチャガードレールと AI コンテキスト供給**：`tools/archguard` と外部ゲート `pangolin check`（`archguard_test.go` 改ざん検知・ゼロエスケープ予算を含む）がテスト／コミット前に設計・データ境界違反を遮断。`pangolin new` は 4 種の AI ルールファイル（`AGENTS.md`／`CLAUDE.md`／Copilot／Cursor）を同梱し、`llms.txt` と `pangolintest` で修正ループを形成 | [ArchGuard とアンチパターン](reference/archguard-and-anti-patterns.md) → [機能・パッケージ選定ガイド](getting-started/capability-catalog.md) |
 
 ---
 
@@ -55,6 +56,7 @@ description: Go エンジニア向けのモジュラーアプリケーション�
 4. **[設定可能な挨拶サービスの構築](tutorials/greeting-application.mdx)**：コンストラクタ DI 登録、設定デフォルト値、環境変数での上書きを組み合わせます。
 5. **[Bookstore チュートリアル](tutorials/bookstore.md)**：実際の PostgreSQL、NATS、デモ IdP を起動し、トランザクション、クロステナント 403 ブロック、バックグラウンドイベント投影を体験します。
 6. **[CLI で自分の Bookstore を作る](tutorials/generated-bookstore.md)**：`pangolin` CLI を使ってそのまま開発できる独立プロジェクトのスケルトンを生成します。
+7. **[ArchGuard とアンチパターン](reference/archguard-and-anti-patterns.md)／[機能・パッケージ選定ガイド](getting-started/capability-catalog.md)**：`tools/archguard`、`pangolin check`、同梱の AI ルールファイルがレイヤ・UOW・権限境界をどう保護するかを確認します。AI エージェントと開発する際はサイトルートの `llms.txt`（または `llms-full.txt`）をコンテキストとして渡せます。
 
 > **2 種類の Bookstore サンプルの違いについて**：チュートリアルを進める際は以下の違いにご注意ください——
 > - **リポジトリ同梱サンプル**（`examples/bookstore`、[Bookstore チュートリアル](tutorials/bookstore.md)）：書籍作成時に **HTTP 201** を返し、レスポンス JSON に `version` フィールドが含まれ、独立したイベント Worker が付属します。
