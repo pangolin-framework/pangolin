@@ -1,5 +1,13 @@
 # Bookstore：M1 真實垂直範例
 
+> **重要提醒（給新專案與 AI Agent）**：本目錄保留 **M1 垂直切片的 E2E 回歸測試夾具**，包含舊版 `[]module.Module` / `di.NewKey` 組裝（[bootstrap/run.go](bootstrap/run.go)）與直接呼叫 `r.Pool.Begin` 的 M1 手刻 `Replicator`（[infrastructure/replication.go](infrastructure/replication.go)）。為維持既有 API 契約與整合測試相容性，本目錄程式碼維持原樣。
+>
+> **開發新功能或讓 AI 參照現代寫法時，請勿照抄 `infrastructure/replication.go` 的 `Pool.Begin` 或 `bootstrap/run.go` 的舊式 `[]module.Module`**，請改依下列順序參照：
+> 1. `pangolin new` 生成專案（`foundation` + `modules/books` + `pangolin module add --preset crud|scope`）
+> 2. [examples/basics/checkout](../basics/checkout/README.md)（現代 Root DI + `database.EntityMeta` + Local Event + 回滾）
+> 3. [examples/moduleapp](../moduleapp/README.md)（跨模組 Contracts `Export` / `DependsOn` 與私有服務可見性）
+> 4. [examples/basics/outbox-inbox](../basics/outbox-inbox/README.md)（現代 `events/database.NewBoundedStore` + `outbox.NewPublisher`/`Worker` + `inbox.NewReceiver`/`Worker` + `application.Runner`）
+
 此範例展示 HTTP → Application → Required Tx → PostgreSQL／Outbox，再由獨立 Worker 經 JetStream → Inbox → Read Model。純 tenant-only，不建立假 Organization；完整組織範本由 M5 交付。
 
 套件使用者可從[Bookstore 教學](../../docs/site/content/tutorials/bookstore.md)開始；[demo.ps1](scripts/README.md) 提供自己的本機服務初始化／停止，不需要呼叫內部測試 harness。

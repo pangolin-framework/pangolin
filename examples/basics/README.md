@@ -16,7 +16,11 @@
 | `go run ./lifecycle` | 進階相容：明示清單的多模組啟停與 `host.Ready` |
 | `go run ./event-envelope` | 建立、編碼與讀回 Integration Event |
 | `go run ./authorization` | Tenant／Scope 授權、User deny 優先與 Feature 不授權 |
+| `go run ./scoped-policy` | 多層 Scope 階層（`tenant` → `org.enterprise` → `org.organization`、`GovernanceOnly`）搭配 `GrantAuthorizer`、雙權限 `ResourcePolicy` 與 User Deny 覆寫角色 Allow（無需 Docker） |
 | `go run ./external-authz` | Mode C 外部權威（`security/scope/external`）搭配 `RoleTemplateStore` 與 `*policy.GrantAuthorizer` |
+| `go run ./outbox-inbox` | 現代 Outbox／Inbox 可靠事件配送（`events/database.NewBoundedStore`、`outbox.Worker`、`inbox.Receiver` 去重與內容衝突、`inbox.Worker` 同交易投影與 `application.Runner`，無需 Docker） |
+| `go run ./startup-checks` | 啟動期 `app.StartupChecks` 與 `migration.New(...).CheckCompatibility` 在 `Start` 前攔截未遷移資料庫 |
+| `go run ./commit-unknown` | `UOW_COMMIT_UNKNOWN` 故障模擬、`transport/http.WriteError` HTTP 503 Problem Details 與 `idempotency.Store.Query` 對帳（`succeeded` / `unknown`） |
 | `go run ./paging-dto` | 統一分頁契約（`application/paging`）、`EntityMeta` keyset SQL、`DecodeQuery` 與 OpenAPI 3.1 自動 DTO Schema |
 | `go run ./platform-services` | Settings／Features／Cache 分層設定、quota 上限與租戶隔離快取 |
 

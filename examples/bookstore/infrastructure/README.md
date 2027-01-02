@@ -1,5 +1,7 @@
 # Book Infrastructure：Repository 與事件薄片
 
+> **提醒**：本檔介紹的 `replication.go` 是 M1 回歸測試薄片（直接使用 `r.Pool.Begin` 與手寫 SQL）。若要參照現代、符合 `archguard` 與 UOW 規範的 Outbox／Inbox + 有界容量組裝寫法，請改看 [examples/basics/outbox-inbox](../../basics/outbox-inbox/README.md) 與 [組裝可靠事件配送](../../../docs/site/content/events/reliable-delivery.md)。
+
 [repository.go](repository.go) 實作 Domain Repository 與可靠 Publisher。每次從 callback context 取得受控 PostgreSQL Executor，附加可信 tenant 條件；查無與 unique violation 轉成 Domain 錯誤。Publish 只接受合法完整 Envelope，核對目前 owner，與 Book 同交易寫 Outbox，不退化為直接 Send。
 
 ## Schema 與生成物

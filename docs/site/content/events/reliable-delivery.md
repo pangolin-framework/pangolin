@@ -143,6 +143,8 @@ if err := publisher.ForProducer("bookstore").PublishJSON(workCtx, "bookstore.boo
 
 :::
 
+> **免 Docker 端到端範例（`v0.12.0-dev`）**：在 `examples/basics` 執行 `go run ./outbox-inbox`，以真實 SQLite 完整演練 `events/database.NewBoundedStore`、`outbox.Worker` 租約配送、`inbox.Receiver` 去重與內容衝突告警，以及 `inbox.Worker` 同交易投影（取代 M1 手刻 `examples/bookstore/infrastructure/replication.go`）。
+
 ## 下一步
 
 - 還沒看過 Command 重複提交防呆？前往 **[Command 冪等與結果對帳](../data/idempotency.md)**。

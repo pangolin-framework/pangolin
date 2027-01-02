@@ -103,6 +103,7 @@ A database-backed application should never wait for the first incoming HTTP requ
 Checks registered via `app.StartupChecks(...)` (or `runtime.Options.StartupChecks`) run **after the DI container is sealed and before any `Module.Start` executes**:
 - If any check returns an error, the application never enters `Start` or `Ready`.
 - Typical uses include verifying database schema compatibility (`runner.CheckCompatibility`; see [Deploying Database Migrations](../data/migrations.md)) and checking full Scope Inventory (see [Resource Scopes](../security/resource-scopes.md)).
+- Runnable sample: run `go run ./startup-checks` (`v0.12.0-dev`) from `examples/basics` to verify an unmigrated database is rejected before `Start` and starts cleanly after migration; CLI-generated projects also register `checkStartupCompatibility` via `runtime.Options.StartupChecks` in `internal/app/app.go`.
 
 ---
 

@@ -103,6 +103,7 @@ DB を利用するアプリケーションが、最初のリクエストを受�
 `app.StartupChecks(...)`（または `runtime.Options.StartupChecks`）で登録されたチェック関数は、**DI コンテナの Seal 後、どの `Module.Start` よりも前**にまとめて実行されます：
 - いずれか 1 つでもエラーを返すと、アプリケーションは `Start` および `Ready` 状態に進みません。
 - 主な用途には、DB スキーマバージョンの互換性検証（`runner.CheckCompatibility`：[データベースマイグレーションのデプロイ](../data/migrations.md) を参照）や完全な Scope Inventory 検査（[リソース Scope](../security/resource-scopes.md) を参照）があります。
+- 実行可能サンプル：`examples/basics` で `go run ./startup-checks`（`v0.12.0-dev`）を実行すると、未マイグレーション時は `Start` 前に拒否され、マイグレーション後に起動することを確認できます。CLI 生成プロジェクトの `internal/app/app.go` も `runtime.Options.StartupChecks` に `checkStartupCompatibility` を登録しています。
 
 ---
 

@@ -103,6 +103,7 @@ if err := app.Run(ctx, rootModule,
 透過 `app.StartupChecks(...)`（或 `runtime.Options.StartupChecks`）註冊的檢查函式，會在 **DI 容器 Seal 之後、任何 `Module.Start` 執行之前** 統一執行：
 - 只要任一檢查回傳錯誤，應用就不會進入 `Start` 與 `Ready` 狀態。
 - 常見用途包括：驗證資料庫 Schema 版本相容性（`runner.CheckCompatibility`，見[部署資料庫遷移](../data/migrations.md)）與檢查完整 Scope Inventory（見[資源 Scope](../security/resource-scopes.md)）。
+- 可執行範例：在 `examples/basics` 執行 `go run ./startup-checks`（`v0.12.0-dev`）觀察未遷移時在 `Start` 前被攔截、遷移後才進入 `Ready`；CLI 生成專案的 `internal/app/app.go` 亦透過 `runtime.Options.StartupChecks` 註冊 `checkStartupCompatibility`。
 
 ---
 

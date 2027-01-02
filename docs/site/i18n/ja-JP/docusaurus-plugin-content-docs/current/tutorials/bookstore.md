@@ -11,6 +11,10 @@ import TabItem from '@theme/TabItem';
 >
 > **2 種類の Bookstore の違い**：このページで扱うのは**フレームワークリポジトリ同梱の 2 プロセス構成サンプル（`examples/bookstore`）**であり、書籍作成時には **HTTP 201** と `version` フィールド付き JSON が返ります。CLI で独自の独立プロジェクト雛形を生成したい場合（作成／取得ともに HTTP 200、`id`/`title` のみ）は **[CLI で自分の Bookstore を作る](generated-bookstore.md)** を参照してください。
 
+:::info[新規プロジェクトおよび AI エージェント向けの現代リファレンス案内]
+`examples/bookstore` には M1 回帰テスト用の薄片 `Replicator`（`r.Pool.Begin`）と旧式 `[]module.Module` bootstrap が残されています。新規開発ではこれらをコピーせず、**[CLI で自分の Bookstore を作る](generated-bookstore.md)**、[書店の会計](../domain/checkout.mdx)、および Docker 不要の `go run ./outbox-inbox`（`examples/basics/outbox-inbox`）を参照してください。
+:::
+
 このチュートリアルを終えると、マルチテナント対応の panGOlin システムが実際に連動して動作する様子を確認できます：
 
 ```text

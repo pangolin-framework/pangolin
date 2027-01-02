@@ -11,6 +11,10 @@ import TabItem from '@theme/TabItem';
 >
 > **兩種 Bookstore 的區別**：本頁操作的是**框架原始碼內建的完整雙程序範例（`examples/bookstore`）**，建立書籍回傳 **HTTP 201** 且回應含 `version` 欄位；如果想直接用 CLI 生成你自己的獨立專案骨架（建立／讀取皆回 HTTP 200、欄位精簡為 `id`/`title`），請前往 **[用 CLI 建立自己的 Bookstore](generated-bookstore.md)**。
 
+:::info[給新專案與 AI 代理的現代範本導引]
+`examples/bookstore` 保留了 M1 回歸測試用的薄片 `Replicator`（`r.Pool.Begin`）與舊版 `[]module.Module` bootstrap。開發新業務時請勿照抄這兩處；現代寫法請改參照 **[用 CLI 建立自己的 Bookstore](generated-bookstore.md)**、[書店結帳實戰](../domain/checkout.mdx)，以及免 Docker 的 `go run ./outbox-inbox`（`examples/basics/outbox-inbox`）。
+:::
+
 完成這個教學後，你會親眼看到一個真實的多租戶 panGOlin 系統如何運作：
 
 ```text

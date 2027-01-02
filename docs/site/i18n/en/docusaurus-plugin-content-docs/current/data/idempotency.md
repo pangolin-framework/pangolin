@@ -118,6 +118,8 @@ When a write returns `uow.ErrCommitUnknown`, the transaction may have succeeded 
 | `unknown` | No record found in the database | **Important**: No record found still does NOT 100% prove the operation never persisted (e.g., replication lag or network partition); continue business reconciliation rather than assuming it never happened. |
 | `expired` | Past the `Retention` period | The system no longer guarantees deduplication with this key; stop automatic retries and handle via manual or business rules. |
 
+> **Runnable sample (`v0.12.0-dev`)**: Run `go run ./commit-unknown` from `examples/basics` for a Docker-free SQLite walkthrough of `uow.ErrCommitUnknown`, `transport/http.WriteError` HTTP `503` Problem Details, and `idempotency.Store.Query` reconciliation (`succeeded` and `unknown`).
+
 ---
 
 ## 4. Security & External Side-Effect Reminders

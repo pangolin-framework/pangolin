@@ -118,6 +118,8 @@ func (s *Service) Create(
 | `unknown` | 資料庫查無紀錄 | **重要**：查無紀錄仍不能 100% 證明原操作絕未落盤（例如主從延遲或網路分區），應繼續按業務對帳流程核對，不可盲目當成未發生。 |
 | `expired` | 已超過 `Retention` 保留期限 | 系統不再承諾用同一 key 防重，應停止自動重試並由人工或業務規則處理。 |
 
+> **可執行範例（`v0.12.0-dev`）**：在 `examples/basics` 執行 `go run ./commit-unknown`，即可免 Docker 實測 `uow.ErrCommitUnknown`、`transport/http.WriteError` HTTP `503` Problem Details 與 `idempotency.Store.Query` 對帳（`succeeded` 與 `unknown` 兩種情境）。
+
 ---
 
 ## 4. 安全與外部副作用提醒

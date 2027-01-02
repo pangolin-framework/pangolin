@@ -303,6 +303,8 @@ func runHostSupportAction(
 
 ## Next Steps
 
+> **Advanced runnable sample (`v0.12.0-dev`)**: Run `go run ./scoped-policy` from `examples/basics` for a real SQLite walkthrough of `tenant` -> `org.enterprise` -> `org.organization` (`GovernanceOnly`), `*policy.GrantAuthorizer`, `application.AuthorizedCommandResult` dual-permission `ResourcePolicy` (`docs.update` / `docs.update.any`), and explicit User Deny overriding Role Allow.
+
 1. Head to **[Definitions, Roles, 4-Layer Grants & Multi-Origin Sync](permissions/definitions-and-grants.md)** to declare permission hierarchies, enable `archguard` typo checks, manage roles/grants, and isolate OIDC role sync via `Origin`.
 2. Head to **[Cross-3-DB Persistence, RLS & Management HTTP API](permissions/storage-and-http.md)** to persist policies across PostgreSQL, MySQL, and SQLite and mount the built-in admin API.
 3. For full HTTP pipeline wiring and security logging, continue to **[HTTP Request Pipeline & Endpoints](http-and-audit.md)**, **[Audit Logging & Hash Chain](../platform/audit-logging.md)**, or **[Resource Scopes & Organization Extension](resource-scopes.md)**.
