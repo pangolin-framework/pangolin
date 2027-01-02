@@ -108,7 +108,7 @@ class PrePushAndReleaseFlowTests(unittest.TestCase):
         real_submods = [s.rel_dir for s in check_release_versions.discover_publishable_submodules(ROOT)]
         self.assertEqual(
             real_submods,
-            ["modules/ai/openai", "modules/identity/oidc", "modules/mcp", "modules/oidcserver", "persistence/bob", "persistence/ent", "platform/blob/s3", "platform/cache/redis", "platform/tabular/excel"],
+            ["modules/ai/openai", "modules/identity/oidc", "modules/mcp", "modules/oidcserver", "persistence/bob", "persistence/ent", "platform/blob/s3", "platform/cache/redis", "platform/mail/gomail", "platform/tabular/excel"],
         )
         (ROOT / ".cache").mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ROOT / ".cache") as tmp:

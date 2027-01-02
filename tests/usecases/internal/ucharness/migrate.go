@@ -17,6 +17,8 @@ import (
 	deviceauthdb "github.com/pangolin-framework/pangolin/modules/deviceauth/database"
 	filemgmtdb "github.com/pangolin-framework/pangolin/modules/filemanagement/database"
 	identitydb "github.com/pangolin-framework/pangolin/modules/identity/database"
+	maildb "github.com/pangolin-framework/pangolin/modules/mail/database"
+	mailtemplatedb "github.com/pangolin-framework/pangolin/modules/mailtemplate/database"
 	notificationdb "github.com/pangolin-framework/pangolin/modules/notification/database"
 	objectlockingdb "github.com/pangolin-framework/pangolin/modules/objectlocking/database"
 	objectmetadatadb "github.com/pangolin-framework/pangolin/modules/objectmetadata/database"
@@ -58,7 +60,7 @@ type MigrationSource struct {
 
 const (
 	MinMigrationVersion int64 = 3000001
-	MaxMigrationVersion int64 = 4980003
+	MaxMigrationVersion int64 = 4990002
 )
 
 // Migrate applies real framework migrations via migration.New(..., JoinFS(...)).
@@ -306,6 +308,14 @@ func ObjectLockingMigration(e database.Engine) MigrationSource {
 
 func NotificationMigration(e database.Engine) MigrationSource {
 	return MigrationSource{Module: "notification", DependsOn: []string{"scope"}, FS: notificationdb.MigrationsFor(e)}
+}
+
+func MailMigration(e database.Engine) MigrationSource {
+	return MigrationSource{Module: "mail", DependsOn: []string{"scope"}, FS: maildb.MigrationsFor(e)}
+}
+
+func MailTemplateMigration(e database.Engine) MigrationSource {
+	return MigrationSource{Module: "mailtemplate", DependsOn: []string{"scope"}, FS: mailtemplatedb.MigrationsFor(e)}
 }
 
 func FileManagementMigration(e database.Engine) MigrationSource {

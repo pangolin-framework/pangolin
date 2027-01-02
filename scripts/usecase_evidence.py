@@ -10,7 +10,7 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = "github.com/pangolin-framework/pangolin/"
-OPTIONAL = ("persistence/bob", "persistence/ent", "modules/ai/openai", "modules/identity/oidc", "modules/mcp", "modules/oidcserver", "platform/blob/s3", "platform/cache/redis", "platform/tabular/excel")
+OPTIONAL = ("persistence/bob", "persistence/ent", "modules/ai/openai", "modules/identity/oidc", "modules/mcp", "modules/oidcserver", "platform/blob/s3", "platform/cache/redis", "platform/mail/gomail", "platform/tabular/excel")
 
 
 def catalog(root=ROOT, module="root"):

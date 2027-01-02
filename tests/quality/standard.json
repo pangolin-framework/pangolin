@@ -28,6 +28,7 @@
     "persistence/ent",
     "platform/blob/s3",
     "platform/cache/redis",
+    "platform/mail/gomail",
     "platform/tabular/excel"
   ],
   "dimensions": {
@@ -83,7 +84,9 @@
         "security/scope/external:FuzzExternalSnapshotVerifyAndClassify",
         "modules/externalcred:FuzzExternalCredStateAndValidation",
         "application/paging:FuzzPagingCursorAndSortExpr",
-        "transport/http:FuzzDecodeQueryAndParsePageRequest"
+        "transport/http:FuzzDecodeQueryAndParsePageRequest",
+        "platform/mail:FuzzValidateAndBuildMIME",
+        "platform/mailtemplate:FuzzMailTemplateValidateAndRender"
       ]
     },
     "T3_adversarial_security": {
@@ -152,7 +155,11 @@
         "modules/decisions/policy:TestBridgeThreeStateRestrictOnlyAndBatch",
         "application/paging:TestPagingCursorReplayTamperAndBoundsFailClosed",
         "persistence/database:TestQuerySpecMaxOffsetAndKeysetGuardFailClosed",
-        "transport/http:TestQueryDTOAndPagingAdversarialFailClosed"
+        "transport/http:TestQueryDTOAndPagingAdversarialFailClosed",
+        "platform/mail:TestTransportOptionsAndExtendedValidation",
+        "platform/mailtemplate:TestAdversarialSafetyLimitsAndErrors",
+        "modules/mail:TestPermissionsSettingsEncryptionAndFailClosed",
+        "modules/mailtemplate:TestMailTemplateServiceLifecycleCacheAndSecurity"
       ]
     },
     "T4_concurrency_race_fault": {
@@ -204,7 +211,9 @@
         "security/scope/external:TestSingleflightBarrierLeaderCancelIsolation",
         "modules/externalcred:TestExternalCredOAuth2PKCEAndConcurrentRefresh",
         "application/paging:TestPagingConcurrentNormalizeAndCursorCodec",
-        "transport/http:TestTypedQueryEndpointAndOpenAPIConcurrent"
+        "transport/http:TestTypedQueryEndpointAndOpenAPIConcurrent",
+        "modules/mail:TestEnqueueAndJobWorkerConcurrentRace",
+        "modules/mailtemplate:TestMailTemplateConcurrentOverrideReadsRace"
       ]
     },
     "T5_real_3db_portability": {
@@ -237,7 +246,8 @@
         "tools/archguard:TestArchguardV051AuditRegressions",
         "tools/archguard:TestArchguardClockDisciplineAdversarialBypasses",
         "tools/archguard:TestArchguardEnforcesAIModuleIsolation",
-        "tools/archguard:TestArchguardEnforcesV012ModuleIsolation"
+        "tools/archguard:TestArchguardEnforcesV012ModuleIsolation",
+        "tools/archguard:TestArchguardEnforcesMailModuleIsolation"
       ]
     },
     "T7_benchmark_and_resource_leak": {
@@ -267,7 +277,11 @@
         "security/scope/external",
         "modules/externalcred",
         "modules/decisions/policy",
-        "application/paging"
+        "application/paging",
+        "platform/mail",
+        "platform/mailtemplate",
+        "modules/mail",
+        "modules/mailtemplate"
       ]
     }
   }

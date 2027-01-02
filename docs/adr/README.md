@@ -45,3 +45,5 @@
 [ADR28 外部與動態權限授權體系](ADR28-dynamic-external-authorization.md)
 
 [ADR29 統一分頁契約、強型別 Query DTO、OpenAPI 3.1 自動 Schema 與模組整合](ADR29-application-paging-and-dto-ergonomics.md)
+
+[ADR30 雙層郵件與郵件樣板模組（wneessen/go-mail 子模組）](ADR30-mail-and-mailtemplate.md)
