@@ -25,6 +25,7 @@ As Go projects and teams grow without architectural guardrails, the same pain po
 | Publishing messages after DB commit causing split-brain on rollback | **Local Event + Outbox / Inbox**: Persist events in the business transaction and deliver reliably with deduplication | [Event Format](events/integration-events.mdx) → [Reliable Delivery](events/reliable-delivery.md) |
 | Dynamic tenant/org/user preferences, quotas, or caches leaking across tenants | **Layered Settings, Features & Scoped Cache**: 5–7 layer resolution, non-authorizing Features, and scope-keyed caches | [Settings & Features](platform/settings.mdx) → [Cache](platform/cache.md) |
 | Copying hundreds of lines of wiring for every new project | **pangolin CLI**: Scaffold standalone projects with auth, DB, and tenant isolation plus module presets and diagnostics | [Generated Bookstore Tutorial](tutorials/generated-bookstore.md) |
+| Architecture drift, UOW/permission bypasses, or shadow packages as teams and AI coding agents scale | **Static Guardrails & AI Context Supply**: `tools/archguard` and the external gate `pangolin check` (with `archguard_test.go` anti-tamper checks and zero escape budget) catch architectural and data-boundary violations before commit; `pangolin new` ships 4 AI rule files (`AGENTS.md`, `CLAUDE.md`, Copilot, Cursor) alongside `llms.txt` and `pangolintest` for a tight fix loop | [ArchGuard & Anti-Patterns](reference/archguard-and-anti-patterns.md) → [Capability Catalog](getting-started/capability-catalog.md) |
 
 ---
 
@@ -55,6 +56,7 @@ Follow these 4 stages in order. **Steps 1–3 require only Go and Git — no Doc
 4. **[Greeting Application](tutorials/greeting-application.mdx)**: Combine constructor DI, layered configuration, and environment overrides.
 5. **[Bookstore Tutorial](tutorials/bookstore.md)**: Run PostgreSQL, NATS, and a demo IdP to exercise transactions, tenant isolation, and background event projection.
 6. **[CLI Generated Bookstore](tutorials/generated-bookstore.md)**: Scaffold a standalone application with `pangolin new`.
+7. **[ArchGuard & Anti-Patterns](reference/archguard-and-anti-patterns.md) / [Capability Catalog](getting-started/capability-catalog.md)**: See how `tools/archguard`, `pangolin check`, and scaffolded AI rule files enforce layer, UOW, and permission boundaries; when working with AI coding agents, pass the site root's `llms.txt` (or `llms-full.txt`) as context.
 
 > **Two Bookstore Samples Note**: Keep the two samples distinct as you read:
 > - **Repository sample** (`examples/bookstore`, see [Bookstore Tutorial](tutorials/bookstore.md)): Book creation returns **HTTP 201**, includes a `version` field, and pairs with a separate event worker.

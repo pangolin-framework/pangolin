@@ -25,6 +25,7 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
 | 寫完資料庫再直接發訊息，發生「DB 回滾但事件已送出」的資料分裂 | **Local Event + Outbox／Inbox**：事件與業務寫入同交易保存，由背景 Worker 可靠配送並去重 | [事件格式](events/integration-events.mdx) → [可靠配送](events/reliable-delivery.md) |
 | 依客戶／組織／使用者動態調整偏好、配額或快取，卻不小心跨租戶污染 | **分層 Settings、Features 與 Scoped Cache**：5–7 層繼承解析、Feature 絕不越權、快取鍵自動帶完整 Scope | [分層設定與 Features](platform/settings.mdx) → [快取](platform/cache.md) |
 | 每次開新專案都要手動複製上百行啟動組裝與設定檔 | **pangolin CLI**：一鍵生成具登入、資料庫與租戶隔離的獨立專案，並支援模組骨架與診斷 | [用 CLI 建立自己的 Bookstore](tutorials/generated-bookstore.md) |
+| 團隊擴編或使用 AI 編碼代理時，容易出現架構漂移、繞過 UOW／權限或亂開影子套件 | **靜態架構護欄與 AI 脈絡供給**：`tools/archguard` 與外部裁判 `pangolin check`（含 `archguard_test.go` 反竄改與零逃生配額）在測試／提交前攔截架構與資料邊界違規；`pangolin new` 內附 4 份 AI 規則檔（`AGENTS.md`／`CLAUDE.md`／Copilot／Cursor），搭配 `llms.txt` 與 `pangolintest` 形成修正閉環 | [架構護欄與反模式](reference/archguard-and-anti-patterns.md) → [功能與套件選型導覽](getting-started/capability-catalog.md) |
 
 ---
 
@@ -55,6 +56,7 @@ description: 為 Go 工程師設計的模組化應用框架入門導覽：建立
 4. **[建立可設定的問候服務](tutorials/greeting-application.mdx)**：動手結合 DI 建構子註冊、設定預設值與環境變數覆寫。
 5. **[Bookstore 教學](tutorials/bookstore.md)**：啟動真實 PostgreSQL、NATS 與示範登入服務，實際體驗交易、跨租戶 403 攔截與背景事件投影。
 6. **[用 CLI 建立自己的 Bookstore](tutorials/generated-bookstore.md)**：改用 `pangolin` CLI 生成可直接開發的獨立專案骨架。
+7. **[架構護欄與反模式](reference/archguard-and-anti-patterns.md)／[功能與套件選型導覽](getting-started/capability-catalog.md)**：了解 `tools/archguard`、`pangolin check` 與專案內附的 AI 規則檔如何守住分層、UOW 與權限邊界；若搭配 AI 代理開發，可直接提供站點根目錄的 `llms.txt`（或 `llms-full.txt`）作為上下文。
 
 > **兩種 Bookstore 範例的小提醒**：閱讀教學時請留意區分——
 > - **套件內既有範例**（`examples/bookstore`，見 [Bookstore 教學](tutorials/bookstore.md)）：建立書籍回傳 **HTTP 201**，回應 JSON 含 `version` 欄位，並搭配獨立事件 Worker。

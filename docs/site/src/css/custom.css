@@ -184,7 +184,8 @@ a:focus-visible, button:focus-visible {outline: 3px solid var(--ifm-color-primar
 .pg-section-heading {display: flex; justify-content: space-between; align-items: end; gap: 2rem; margin-bottom: 1.75rem;}
 .pg-section h2 {font-size: 1.9rem; letter-spacing: -.03em;}
 .pg-section-heading a {white-space: nowrap; font-size: .9rem; padding-bottom: .6rem;}
-.pg-topics {display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.5rem;}
+.pg-topics {display: grid; grid-template-columns: repeat(2, 1fr); gap: 1.5rem 2rem;}
+.pg-topic-links {display: flex; flex-wrap: wrap; gap: .6rem 1.25rem; align-items: center;}
 .pg-topic {padding: 1.5rem 0; border-top: 2px solid var(--pg-sand);}
 .pg-topic-label {font-size: .85rem; font-weight: 650; display: flex; align-items: center; gap: .6rem; color: var(--ifm-color-primary); margin-bottom: 1rem;}
 .pg-topic-label span {font-size: 1.3rem;}
@@ -209,7 +210,7 @@ a:focus-visible, button:focus-visible {outline: 3px solid var(--ifm-color-primar
 @media(max-width: 996px) {
   .pg-hero {padding: 3.5rem 0;}
   .pg-hero-grid {gap: 2rem;}
-  .pg-topics {gap: 1rem;}
+  .pg-topics {gap: 1.25rem 1.5rem;}
   .pg-start {grid-template-columns: 1fr; gap: 1rem;}
   .pg-section-heading {display: block;}
   .pg-section-heading a {display: inline-block;}
