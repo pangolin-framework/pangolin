@@ -140,7 +140,9 @@ description: panGOlin Framework の 5 大選定マトリクスと 9 ドメイン
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/definitions` | コア内蔵 | あり（`database` サブパッケージ） | 動的定義 |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/jobs` | コア内蔵 | あり（`database` サブパッケージ） | 5 フィールド Cron |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/jobs/http` | コア内蔵 | なし | Jobs・Cron 制御 HTTP（`uow.ReadWrite` 監査） |
-| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/mail` | コア内蔵 | なし | 純標準ライブラリ SMTP/TLS・CRLF 防御・テンプレート |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/mail` | コア内蔵 | なし | 中立メッセージ／転送契約・`TransportFactory`・`NullMailer`・`MemoryMailer`（旧 `SMTPMailer`／`Renderer` は `Deprecated`） |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/mail/gomail` | 独立サブモジュール | なし | 別途 `go get`（`github.com/wneessen/go-mail` 隔離・サードパーティ型非漏洩） |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/mailtemplate` | コア内蔵 | なし | `Subject`／自動エスケープ HTML／Text／`standard.layout`・`kernel/vfs`＋`platform/i18n`・AST 検証 |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/statemachine` | コア内蔵 | あり（`database` サブパッケージ、`4800001`） | 集約ステートマシンと遷移履歴 |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/tabular` | コア内蔵 | なし | 依存ゼロ CSV ストリーム・数式インジェクション防御 |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/tabular/excel` | サブモジュール | なし | 別途 `go get`（`excelize/v2` `.xlsx` 隔離） |
@@ -154,6 +156,8 @@ description: panGOlin Framework の 5 大選定マトリクスと 9 ドメイン
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/objectlocking` | 任意モジュール | あり（`4960005`） | WebDAV 風チェックアウトロック |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/objectversioning` | 任意モジュール | あり | 多相バージョン履歴 |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/notification` | 任意モジュール | あり（`4960007`） | 受信トレイ・必須セキュリティ通知 |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/mail` | 任意モジュール | あり（`4990001`） | 12 件の暗号化／非ユーザー層 `mail.*` 設定・`platform/jobs` キュー・`/mail/*` HTTP |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/mailtemplate` | 任意モジュール | あり（`4990002`） | スコープ別 DB 上書き・`kernel/cache` エポック無効化・CAS 試描画・`/mail-templates/*` HTTP |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/filemanagement` | 任意モジュール | あり（`4960008`） | 仮想ディレクトリ・クォータ予約 |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/workflow` | 任意モジュール | あり | 永続ワークフロー・動的 JSON 定義（`4960009`） |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/approval` | 任意モジュール | あり（`4960010`） | 承認ガバナンス・自己承認防止・スナップショット検証 |

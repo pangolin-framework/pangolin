@@ -6,6 +6,10 @@ description: Send CRLF-safe transactional emails with platform/mail and manage i
 
 # Notification Center & Stdlib Mail
 
+:::tip[New in v0.12.0]
+`v0.12.0` adds the two-layer mail and mail template modules (`platform/mail/gomail`, `platform/mailtemplate`, `modules/mail`, and `modules/mailtemplate`, ADR30). Legacy `v0.11.0` `platform/mail.SMTPMailer` and `platform/mail.Renderer` remain backward-compatible and marked `Deprecated`; for new applications, see **[Two-Layer Mail & Mail Template Modules](./mail-and-mailtemplate.md)**.
+:::
+
 v0.11.0 introduces the zero-dependency `platform/mail` package and the portable `modules/notification` module (migration `4960007`).
 
 ## 1. Pure-Stdlib Mail Transport (`platform/mail`)

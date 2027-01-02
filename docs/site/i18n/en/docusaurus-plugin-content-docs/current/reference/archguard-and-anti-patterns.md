@@ -71,6 +71,7 @@ func TestArchitectureGuardrails(t *testing.T) {
 | `CLOCK_NO_SQL_WALL_CLOCK` | (New in `v0.7.1`, `EnforceClockDiscipline: true`) Scans Go SQL DML strings for database wall-clock calls (`NOW()`, `CURRENT_TIMESTAMP`, `DATETIME('now')`, `UNIXEPOCH()`), excluding DDL `DEFAULT` clauses | `//archguard:allow-sql-wall-clock reason=...` |
 | `TEST_NO_WALL_CLOCK_WAIT` | (New in `v0.7.1`, `EnforceTestClockDiscipline: true`) Forbids unannotated `time.Sleep` / `time.After` in `*_test.go`, requiring `*clock.Fake` or channel synchronization | `//archguard:allow-test-wait reason=...` (genuine OS timeouts or live external broker waits only) |
 | `AI_MODULE_ISOLATION` | (New in `v0.9.0`) Enforces unidirectional isolation across `modules/ai`, `modules/aitools`, `modules/aiagent`, `modules/aiworkspace`, `modules/mcp`, and `transport/http` so SDKs and core transports never couple backwards | None |
+| `MAIL_MODULE_ISOLATION` | (New in `v0.12.0`) Forbids core layers from importing `modules/mail*`, restricts `github.com/wneessen/go-mail` to `platform/mail/gomail`, keeps `modules/mail` and `modules/mailtemplate` decoupled, and limits `transport/http` imports to `*/http` packages | None |
 
 :::tip[New in v0.7.1]
 Projects scaffolded with `pangolin new` now ship `archguard_test.go` with `EnforceModuleContracts: true`, `EnforceClockDiscipline: true`, and `EnforceTestClockDiscipline: true` enabled by default, plus clock-injection rules in `AGENTS.md` and `.github/copilot-instructions.md`. See [Clock & Deterministic Time](../fundamentals/clock.md).

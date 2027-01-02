@@ -140,7 +140,9 @@ This page is the single authoritative package selection guide for engineers and 
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/definitions` | Core | Yes (`database` subpackage) | Dynamic definitions |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/jobs` | Core | Yes (`database` subpackage) | 5-field cron & background jobs |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/jobs/http` | Core | No | Jobs & Cron control-plane HTTP (`uow.ReadWrite` audited) |
-| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/mail` | Core | No | Pure-stdlib SMTP/TLS/CRLF guard & multipart templates |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/mail` | Core | No | Neutral message/transport contracts, `TransportFactory`, `NullMailer`, `MemoryMailer` (legacy `SMTPMailer`/`Renderer` deprecated) |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/mail/gomail` | Sub-module | No | Separate `go get` (isolates `github.com/wneessen/go-mail`, zero third-party type leakage) |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/mailtemplate` | Core | No | `Subject`/auto-escaped HTML/Text/`standard.layout`, `kernel/vfs` + `platform/i18n`, AST guardrails |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/statemachine` | Core | Yes (`database` subpackage, `4800001`) | Aggregate state machine & transition history |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/tabular` | Core | No | Zero-dep streaming CSV & formula-injection defense |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/tabular/excel` | Sub-module | No | Separate `go get` (isolates `excelize/v2` `.xlsx` streaming) |
@@ -154,6 +156,8 @@ This page is the single authoritative package selection guide for engineers and 
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/objectlocking` | Optional | Yes (`4960005`) | WebDAV-style checkout edit locks (hashed tokens only) |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/objectversioning` | Optional | Yes | Polymorphic version snapshots |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/notification` | Optional | Yes (`4960007`) | In-app inbox & mandatory security categories |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/mail` | Optional | Yes (`4990001`) | 12 encrypted/non-user `mail.*` settings, `platform/jobs` queue & `/mail/*` HTTP |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/mailtemplate` | Optional | Yes (`4990002`) | Scoped DB overrides, `kernel/cache` epoch invalidation, CAS + trial render & `/mail-templates/*` HTTP |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/filemanagement` | Optional | Yes (`4960008`) | Virtual directory tree & short-UOW quota reservations |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/workflow` | Optional | Yes | Durable workflow engine & dynamic JSON graphs (`4960009`) |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/approval` | Optional | Yes (`4960010`) | Approval governance, anti-self-approval, snapshot hash |
