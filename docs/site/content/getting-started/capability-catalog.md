@@ -140,7 +140,9 @@ description: panGOlin Framework 五大高頻架構選型矩陣與九大功能域
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/definitions` | 核心內建 | 是（`database` 子套件） | 動態定義管理 |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/jobs` | 核心內建 | 是（`database` 子套件） | 5 欄位 Cron 與背景排程 |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/jobs/http` | 核心內建 | 否 | Jobs／Cron 控制面 HTTP（需 `uow.ReadWrite` 稽核） |
-| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/mail` | 核心內建 | 否 | 純標準庫 SMTP／TLS／CRLF 防護與多部件模板 |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/mail` | 核心內建 | 否 | 中立訊息／傳輸契約、`TransportFactory`、`NullMailer`、`MemoryMailer`（舊版 `SMTPMailer`／`Renderer` 標註 `Deprecated`） |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/mail/gomail` | 獨立子模組 | 否 | 另行 `go get`（隔離 `github.com/wneessen/go-mail`，零第三方型別外洩） |
+| **Platform Services** | `github.com/pangolin-framework/pangolin/platform/mailtemplate` | 核心內建 | 否 | `Subject`／自動跳脫 HTML／Text／`standard.layout`、`kernel/vfs`＋`platform/i18n` 與 AST 防護 |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/statemachine` | 核心內建 | 是（`database` 子套件，`4800001`） | 聚合根狀態機與歷史紀錄 |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/tabular` | 核心內建 | 否 | 零依賴串流 CSV 與公式注入防護 |
 | **Platform Services** | `github.com/pangolin-framework/pangolin/platform/tabular/excel` | 獨立子模組 | 否 | 另行 `go get`（隔離 `excelize/v2` `.xlsx` 串流） |
@@ -154,6 +156,8 @@ description: panGOlin Framework 五大高頻架構選型矩陣與九大功能域
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/objectlocking` | 選用模組 | 是（`4960005`） | WebDAV 風格簽出鎖（僅存 token 雜湊） |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/objectversioning` | 選用模組 | 是 | 多型版本快照 |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/notification` | 選用模組 | 是（`4960007`） | 站內通知與強制安全分類偏好 |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/mail` | 選用模組 | 是（`4990001`） | 12 項加密／非使用者層 `mail.*` 設定、`platform/jobs` 交易式佇列與 `/mail/*` HTTP |
+| **Business Modules** | `github.com/pangolin-framework/pangolin/modules/mailtemplate` | 選用模組 | 是（`4990002`） | 跨 Scope DB 覆寫、`kernel/cache` 版本戳失效、CAS 試算與 `/mail-templates/*` HTTP |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/filemanagement` | 選用模組 | 是（`4960008`） | 虛擬目錄樹與短 UOW 配額預留 |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/workflow` | 選用模組 | 是 | 長流程引擎與動態 JSON 流程圖（`4960009`） |
 | **Business Modules** | `github.com/pangolin-framework/pangolin/modules/approval` | 選用模組 | 是（`4960010`） | 簽核治理、防自簽與快照雜湊校驗 |

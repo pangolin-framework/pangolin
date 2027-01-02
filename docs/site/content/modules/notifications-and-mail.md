@@ -6,6 +6,10 @@ description: 使用 platform/mail 寄送防 CRLF 注入郵件，並透過 module
 
 # 通知中心與純標準庫寄信
 
+:::tip[New in v0.12.0]
+`v0.12.0` 新增雙層郵件與郵件樣板模組（`platform/mail/gomail`、`platform/mailtemplate`、`modules/mail`、`modules/mailtemplate`，ADR30）。既有 `v0.11.0` 的 `platform/mail.SMTPMailer` 與 `platform/mail.Renderer` 保持向後相容並標註 `Deprecated`；新專案請參閱 **[雙層郵件寄送與郵件樣板模組](./mail-and-mailtemplate.md)**。
+:::
+
 v0.11.0 提供零額外第三方依賴的 `platform/mail` SMTP／模板配接層，以及跨三庫的 `modules/notification`（遷移 `4960007`）。
 
 ## 1. 純標準庫郵件傳輸（`platform/mail`）
