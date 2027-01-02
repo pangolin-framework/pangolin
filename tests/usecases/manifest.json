@@ -4666,5 +4666,47 @@
     "status": "catalogued",
     "spec": ["ADR28"],
     "invariants": ["INV-EXT-006"]
+  },
+  {
+    "id": "UC-MAIL-01",
+    "priority": "P1",
+    "test": "platform/mail/gomail.TestUC_MAIL_01_GoMailSMTPContract",
+    "subtests": [
+      "happy-utf8-multipart-attachments-and-inline-cid-roundtrip",
+      "negative-starttls-downgrade-and-insecure-auth-fail-closed",
+      "boundary-header-spoofing-oversized-attachments-and-module-di"
+    ],
+    "engines": [],
+    "status": "catalogued",
+    "spec": ["ADR30"],
+    "invariants": ["INV-MAIL-001"]
+  },
+  {
+    "id": "UC-MAIL-02",
+    "priority": "P1",
+    "test": "tests/usecases/modules/mail.TestUC_MAIL_02_TransactionalQueueAndSettingsEncryption",
+    "subtests": [
+      "happy-uow-commit-queues-delivery-and-redacts-smtp-password",
+      "negative-rollback-and-missing-transport-fail-closed",
+      "boundary-idempotency-deduplicates-requeued-mail"
+    ],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "status": "catalogued",
+    "spec": ["ADR30"],
+    "invariants": ["INV-MAIL-002"]
+  },
+  {
+    "id": "UC-MAIL-03",
+    "priority": "P1",
+    "test": "tests/usecases/modules/mail.TestUC_MAIL_03_TemplateOverridesLayoutXSSAndPreview",
+    "subtests": [
+      "happy-vfs-layout-override-and-restore-invalidate-cache",
+      "negative-xss-escaped-crlf-and-unsafe-directives-blocked",
+      "boundary-missing-key-and-cas-conflict-fail-closed"
+    ],
+    "engines": ["sqlite", "postgres", "mysql"],
+    "status": "catalogued",
+    "spec": ["ADR30"],
+    "invariants": ["INV-MAIL-003"]
   }
 ]

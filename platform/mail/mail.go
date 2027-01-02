@@ -1,7 +1,8 @@
-// Package mail provides a pure-stdlib transactional email port, SMTP adapter
-// (implicit TLS 465, STARTTLS 587, plain relay) with strict CRLF header
-// injection defense and attachment limits, MemoryMailer for tests, and
-// kernel/vfs + platform/i18n multipart template rendering.
+// Package mail provides a provider-neutral transactional email port (Mailer),
+// neutral message and SMTP transport contracts (TransportOptions,
+// TransportFactory), strict CRLF header-injection defense, attachment/inline
+// CID limits, MemoryMailer and NullMailer, and legacy v0.11 net/smtp and
+// Renderer compatibility adapters.
 package mail
 
 import (
@@ -13,6 +14,8 @@ import (
 	"fmt"
 	"html/template"
 	"io/fs"
+	"log/slog"
+	"maps"
 	"mime/multipart"
 	"net"
 	"net/mail"
@@ -21,8 +24,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"text/template/parse"
 	texttpl "text/template"
+	"text/template/parse"
 	"time"
 
 	"github.com/pangolin-framework/pangolin/kernel/clock"
@@ -31,9 +34,43 @@ import (
 const DefaultMaxAttachmentBytes int64 = 10 << 20 // 10 MiB
 
 var (
-	ErrInvalid         = errors.New("MAIL_INVALID")
-	ErrHeaderInjection = errors.New("MAIL_HEADER_INJECTION")
-	ErrTooLarge        = errors.New("MAIL_ATTACHMENT_TOO_LARGE")
+	ErrInvalid              = errors.New("MAIL_INVALID")
+	ErrHeaderInjection      = errors.New("MAIL_HEADER_INJECTION")
+	ErrTooLarge             = errors.New("MAIL_ATTACHMENT_TOO_LARGE")
+	ErrTransportUnavailable = errors.New("MAIL_TRANSPORT_UNAVAILABLE")
+	ErrSendFailed           = errors.New("MAIL_SEND_FAILED")
+)
+
+// Priority specifies outbound email importance.
+type Priority string
+
+const (
+	PriorityNormal Priority = ""
+	PriorityLow    Priority = "low"
+	PriorityHigh   Priority = "high"
+)
+
+// SecurityMode configures SMTP transport encryption.
+type SecurityMode string
+
+const (
+	SecurityNone        SecurityMode = "none"
+	SecuritySTARTTLS    SecurityMode = "starttls"
+	SecurityImplicitTLS SecurityMode = "implicit_tls"
+)
+
+// AuthType configures SMTP authentication mechanism.
+type AuthType string
+
+const (
+	AuthNone        AuthType = "none"
+	AuthAuto        AuthType = "auto"
+	AuthPlain       AuthType = "plain"
+	AuthLogin       AuthType = "login"
+	AuthCRAMMD5     AuthType = "cram_md5"
+	AuthSCRAMSHA1   AuthType = "scram_sha1"
+	AuthSCRAMSHA256 AuthType = "scram_sha256"
+	AuthXOAUTH2     AuthType = "xoauth2"
 )
 
 // Attachment carries one email file attachment.
@@ -43,24 +80,150 @@ type Attachment struct {
 	Data        []byte
 }
 
-// Message represents one outbound email.
+// InlineAttachment carries one CID-referenced inline attachment (e.g. embedded logo).
+type InlineAttachment struct {
+	ContentID   string
+	Filename    string
+	ContentType string
+	Data        []byte
+}
+
+// Message represents one outbound email using panGOlin's neutral contract.
 type Message struct {
-	From           string
-	To             []string
-	CC             []string
-	BCC            []string
-	ReplyTo        string
-	Subject        string
-	TextBody       string
-	HTMLBody       string
-	Attachments    []Attachment
-	Headers        map[string]string
-	IdempotencyKey string
+	From              string
+	FromName          string
+	To                []string
+	CC                []string
+	BCC               []string
+	ReplyTo           string
+	Subject           string
+	TextBody          string
+	HTMLBody          string
+	Attachments       []Attachment
+	InlineAttachments []InlineAttachment
+	Priority          Priority
+	Headers           map[string]string
+	IdempotencyKey    string
 }
 
 // Mailer delivers email messages.
 type Mailer interface {
 	Send(ctx context.Context, msg Message) error
+}
+
+// TransportOptions configures a provider-neutral SMTP transport (for example
+// platform/mail/gomail). Password is always redacted by String and LogValue.
+type TransportOptions struct {
+	Host               string
+	Port               int
+	Username           string
+	Password           string
+	Security           SecurityMode
+	Auth               AuthType
+	HELO               string
+	Timeout            time.Duration
+	MaxAttachmentBytes int64
+	TLSConfig          *tls.Config
+	AllowInsecureAuth  bool
+	Clock              clock.Clock
+}
+
+// Normalize returns a copy of o with safe defaults populated for unset fields.
+// Unset Security defaults to SecuritySTARTTLS (fail-closed against plaintext).
+func (o TransportOptions) Normalize() TransportOptions {
+	o.Host = strings.TrimSpace(o.Host)
+	o.HELO = strings.TrimSpace(o.HELO)
+	if o.Security == "" {
+		o.Security = SecuritySTARTTLS
+	}
+	if o.Auth == "" {
+		if o.Username != "" {
+			o.Auth = AuthAuto
+		} else {
+			o.Auth = AuthNone
+		}
+	}
+	if o.Timeout == 0 {
+		o.Timeout = 15 * time.Second
+	}
+	if o.MaxAttachmentBytes == 0 {
+		o.MaxAttachmentBytes = DefaultMaxAttachmentBytes
+	}
+	return o
+}
+
+// Validate checks SMTP transport options, enforcing TLS/auth safety invariants
+// and rejecting CRLF/NUL characters.
+func (o TransportOptions) Validate() error {
+	if hasCRLF(o.Host) || hasCRLF(o.HELO) || hasCRLF(o.Username) {
+		return ErrHeaderInjection
+	}
+	if o.Timeout < 0 {
+		return fmt.Errorf("%w: timeout must not be negative", ErrInvalid)
+	}
+	if o.MaxAttachmentBytes < 0 {
+		return fmt.Errorf("%w: max attachment bytes must not be negative", ErrInvalid)
+	}
+	n := o.Normalize()
+	if n.Host == "" || strings.ContainsAny(n.Host, " \t") {
+		return fmt.Errorf("%w: valid SMTP host required", ErrInvalid)
+	}
+	if n.Port < 1 || n.Port > 65535 {
+		return fmt.Errorf("%w: SMTP port must be between 1 and 65535", ErrInvalid)
+	}
+	switch n.Security {
+	case SecurityNone, SecuritySTARTTLS, SecurityImplicitTLS:
+	default:
+		return fmt.Errorf("%w: unsupported SMTP security mode %q", ErrInvalid, n.Security)
+	}
+	switch n.Auth {
+	case AuthNone, AuthAuto, AuthPlain, AuthLogin, AuthCRAMMD5, AuthSCRAMSHA1, AuthSCRAMSHA256, AuthXOAUTH2:
+	default:
+		return fmt.Errorf("%w: unsupported SMTP auth type %q", ErrInvalid, n.Auth)
+	}
+	if n.Auth != AuthNone && strings.TrimSpace(n.Username) == "" {
+		return fmt.Errorf("%w: SMTP username required for auth %q", ErrInvalid, n.Auth)
+	}
+	if n.Security == SecurityNone && n.Auth != AuthNone && !n.AllowInsecureAuth {
+		return fmt.Errorf("%w: refusing SMTP auth %q over plaintext without AllowInsecureAuth", ErrInvalid, n.Auth)
+	}
+	return nil
+}
+
+// String formats TransportOptions with Password strictly redacted.
+func (o TransportOptions) String() string {
+	n := o.Normalize()
+	pw := ""
+	if o.Password != "" {
+		pw = "[REDACTED]"
+	}
+	return fmt.Sprintf("TransportOptions{Host:%q, Port:%d, Security:%q, Auth:%q, Username:%q, Password:%q, Timeout:%s, AllowInsecureAuth:%t}",
+		n.Host, n.Port, n.Security, n.Auth, n.Username, pw, n.Timeout, n.AllowInsecureAuth)
+}
+
+// LogValue implements slog.LogValuer with Password strictly redacted.
+func (o TransportOptions) LogValue() slog.Value {
+	n := o.Normalize()
+	pw := ""
+	if o.Password != "" {
+		pw = "[REDACTED]"
+	}
+	return slog.GroupValue(
+		slog.String("host", n.Host),
+		slog.Int("port", n.Port),
+		slog.String("security", string(n.Security)),
+		slog.String("auth", string(n.Auth)),
+		slog.String("username", n.Username),
+		slog.String("password", pw),
+		slog.Duration("timeout", n.Timeout),
+		slog.Bool("allow_insecure_auth", n.AllowInsecureAuth),
+	)
+}
+
+// TransportFactory constructs a Mailer from neutral TransportOptions.
+// The production SMTP implementation lives in sub-module platform/mail/gomail.
+type TransportFactory interface {
+	NewMailer(opts TransportOptions) (Mailer, error)
 }
 
 func hasCRLF(s string) bool {
@@ -86,6 +249,14 @@ func Validate(msg Message, maxAttachmentBytes int64) error {
 	}
 	if _, err := validateAddr(msg.From); err != nil {
 		return err
+	}
+	if hasCRLF(msg.FromName) {
+		return ErrHeaderInjection
+	}
+	switch msg.Priority {
+	case PriorityNormal, PriorityLow, PriorityHigh:
+	default:
+		return fmt.Errorf("%w: unsupported priority %q", ErrInvalid, msg.Priority)
 	}
 	if len(msg.To) == 0 && len(msg.CC) == 0 && len(msg.BCC) == 0 {
 		return fmt.Errorf("%w: at least one recipient required", ErrInvalid)
@@ -124,6 +295,24 @@ func Validate(msg Message, maxAttachmentBytes int64) error {
 		total += int64(len(att.Data))
 		if total > maxAttachmentBytes {
 			return ErrTooLarge
+		}
+	}
+	if len(msg.InlineAttachments) > 0 {
+		seenCID := make(map[string]struct{}, len(msg.InlineAttachments))
+		for _, in := range msg.InlineAttachments {
+			if strings.TrimSpace(in.ContentID) == "" || strings.TrimSpace(in.Filename) == "" ||
+				hasCRLF(in.ContentID) || hasCRLF(in.Filename) || hasCRLF(in.ContentType) {
+				return ErrHeaderInjection
+			}
+			cid := strings.TrimSpace(in.ContentID)
+			if _, dup := seenCID[cid]; dup {
+				return fmt.Errorf("%w: duplicate inline content_id %q", ErrInvalid, cid)
+			}
+			seenCID[cid] = struct{}{}
+			total += int64(len(in.Data))
+			if total > maxAttachmentBytes {
+				return ErrTooLarge
+			}
 		}
 	}
 	return nil
@@ -273,6 +462,23 @@ func (m *MemoryMailer) Send(ctx context.Context, msg Message) error {
 	cp.To = slices.Clone(msg.To)
 	cp.CC = slices.Clone(msg.CC)
 	cp.BCC = slices.Clone(msg.BCC)
+	if len(msg.Headers) > 0 {
+		cp.Headers = maps.Clone(msg.Headers)
+	}
+	if len(msg.Attachments) > 0 {
+		cp.Attachments = make([]Attachment, len(msg.Attachments))
+		for i, att := range msg.Attachments {
+			att.Data = slices.Clone(att.Data)
+			cp.Attachments[i] = att
+		}
+	}
+	if len(msg.InlineAttachments) > 0 {
+		cp.InlineAttachments = make([]InlineAttachment, len(msg.InlineAttachments))
+		for i, in := range msg.InlineAttachments {
+			in.Data = slices.Clone(in.Data)
+			cp.InlineAttachments[i] = in
+		}
+	}
 	m.mu.Lock()
 	m.messages = append(m.messages, cp)
 	m.mu.Unlock()
@@ -287,7 +493,40 @@ func (m *MemoryMailer) Sent() []Message {
 	return out
 }
 
-// SMTPConfig configures the pure-stdlib SMTPMailer.
+// Reset clears all captured messages.
+func (m *MemoryMailer) Reset() {
+	m.mu.Lock()
+	m.messages = nil
+	m.mu.Unlock()
+}
+
+// NullMailer validates outbound messages and discards them without sending.
+type NullMailer struct {
+	maxAttachmentBytes int64
+}
+
+// NewNullMailer constructs a NullMailer using DefaultMaxAttachmentBytes.
+func NewNullMailer() *NullMailer {
+	return &NullMailer{maxAttachmentBytes: DefaultMaxAttachmentBytes}
+}
+
+// Send validates ctx and msg without performing any network delivery.
+func (n *NullMailer) Send(ctx context.Context, msg Message) error {
+	if ctx == nil {
+		return ErrInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if n == nil {
+		return ErrInvalid
+	}
+	return Validate(msg, n.maxAttachmentBytes)
+}
+
+// SMTPConfig configures the legacy pure-stdlib SMTPMailer.
+//
+// Deprecated: Use TransportOptions with sub-module platform/mail/gomail instead.
 type SMTPConfig struct {
 	Addr               string
 	Username           string
@@ -300,11 +539,16 @@ type SMTPConfig struct {
 	Clock              clock.Clock
 }
 
-// SMTPMailer delivers messages over SMTP with TLS/STARTTLS and CRLF defenses.
+// SMTPMailer delivers messages over net/smtp with TLS/STARTTLS and CRLF defenses.
+//
+// Deprecated: Use platform/mail/gomail.New with TransportOptions instead.
 type SMTPMailer struct {
 	cfg SMTPConfig
 }
 
+// NewSMTPMailer constructs a legacy net/smtp Mailer.
+//
+// Deprecated: Use platform/mail/gomail.New with TransportOptions instead.
 func NewSMTPMailer(cfg SMTPConfig) (*SMTPMailer, error) {
 	if strings.TrimSpace(cfg.Addr) == "" {
 		return nil, fmt.Errorf("%w: SMTP Addr required", ErrInvalid)
@@ -400,6 +644,9 @@ func (s *SMTPMailer) Send(ctx context.Context, msg Message) error {
 
 // Renderer renders localized multipart HTML (auto-escaped) and plain-text mail
 // templates loaded from an io/fs.FS (typically kernel/vfs Overlay).
+//
+// Deprecated: Use platform/mailtemplate instead for Subject/HTML/Text,
+// reusable layouts, i18n helpers, bounded output, and DB override support.
 type Renderer struct {
 	FS fs.FS
 }

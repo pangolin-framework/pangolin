@@ -1516,5 +1516,47 @@
         "tests/usecases/security/externalauthz.TestUC_EXT_12_ArchguardAuthzDesignAdvisoryNonBlocking"
       ]
     }
+  },
+  {
+    "id": "INV-MAIL-001",
+    "owner": "platform/mail/gomail",
+    "statement": "platform/mail/gomail 以中立型別封裝 github.com/wneessen/go-mail，預設 SecuritySTARTTLS、拒絕未授權明文認證與標頭注入/超限附件，並遮蔽日誌與字串中的憑證。",
+    "spec": "docs/adr/ADR30-mail-and-mailtemplate.md#s-mail-invariants",
+    "usecases": ["UC-MAIL-01"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "本地環回 SMTP 驗證 UTF-8/HTML+Text/附件/行內 CID 往返，並驗證 STARTTLS 降級、明文認證、標頭注入與超限附件一律 fail-closed。",
+      "sources": [
+        "platform/mail/gomail.TestUC_MAIL_01_GoMailSMTPContract"
+      ]
+    }
+  },
+  {
+    "id": "INV-MAIL-002",
+    "owner": "modules/mail",
+    "statement": "modules/mail 於可寫 UOW 原子保存寄送紀錄與 jobs 任務、以 keyring 加密 smtp.password 並遮蔽檢視、依冪等鍵去重，SMTP I/O 在交易外執行且缺 TransportFactory/StaticMailer 一律 fail-closed。",
+    "spec": "docs/adr/ADR30-mail-and-mailtemplate.md#s-mail-invariants",
+    "usecases": ["UC-MAIL-02"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "UOW 提交原子入隊與密碼密文／脫敏視圖、回滾不殘留、無 TransportFactory 回傳 ErrTransportUnavailable，重複 IdempotencyKey 冪等去重。",
+      "sources": [
+        "tests/usecases/modules/mail.TestUC_MAIL_02_TransactionalQueueAndSettingsEncryption"
+      ]
+    }
+  },
+  {
+    "id": "INV-MAIL-003",
+    "owner": "modules/mailtemplate",
+    "statement": "modules/mailtemplate 結合 VFS、i18n 與 DB 覆寫並以快取 epoch 失效，強制 HTML 自動跳脫、阻擋危險指令與 CRLF 主旨注入，寫入前執行試算驗證與樂觀 CAS。",
+    "spec": "docs/adr/ADR30-mail-and-mailtemplate.md#s-mail-invariants",
+    "usecases": ["UC-MAIL-03"],
+    "oracle": {
+      "kind": "observable-contract",
+      "observation": "VFS/Layout/DB 覆寫與刪除後即時失效快取，XSS 自動跳脫、CRLF 與危險指令遭拒絕，缺鍵試算與過期 CAS 版本 fail-closed。",
+      "sources": [
+        "tests/usecases/modules/mail.TestUC_MAIL_03_TemplateOverridesLayoutXSSAndPreview"
+      ]
+    }
   }
 ]

@@ -131,3 +131,10 @@ v0.12.0（附加遷移 `4970001`–`4970006`，零新增根依賴、零 CGO）�
 - `modules/identity/webauthn` 與 `modules/identity/webauthn/database`（`4970004_identity_webauthn.sql`）：100% 純標準庫嚴格 RFC 8949 CBOR、COSE `ES256`/`EdDSA`/`RS256`（>=2048-bit）驗簽、`EphemeralStore` 單次挑戰、相容同步型 Passkey（`signCount == 0`）的複製偵測、最後因子防誤鎖、`identity.MFAProvider` 與解耦 `ACRProvider`（搭配 `modules/identity/database` `4970006_identity_session_webauthn.sql` 以 `session_authentications` 保存工作階段的驗證方法，另以 `ValidateAuthSnapshot` 核對快取）。
 - `modules/scim`、`modules/scim/database`（`4970005_scim.sql`）與 `modules/scim/http`：純標準庫 RFC 7643/7644 入站佈建、白名單 Filter 轉譯、相容 Entra ID/Okta `PATCH` 語法、`policy.GrantStore.SyncOriginRoles`（`scim:<provider>`），以及單一可寫 UOW 內即時全鏈路撤權。
 - `tools/archguard` 新增 `V012_MODULE_ISOLATION` 隔離規則，`tests/portability` 新增 `4970001`–`4970006` 可攜性與 PostgreSQL `ExtractPostgresRLS` 驗證。
+
+v0.12.0 雙層寄信與郵件樣板模組（附加遷移 `4990001`–`4990002`，根 `go.mod` 零新增依賴，詳見 [ADR30](../adr/ADR30-mail-and-mailtemplate.md)）：
+- `platform/mail`（中立 `Message`、`Attachment`、`InlineAttachment`、`Priority`、`TransportOptions`、`TransportFactory`、`NullMailer`；舊版 `SMTPMailer`／`Renderer` 標記 `Deprecated`）。
+- `platform/mail/gomail`（獨立可發布子模組，嚴格隔離 `github.com/wneessen/go-mail`，零第三方型別外洩）。
+- `platform/mailtemplate`（原生 `Subject`／自動跳脫 `HTML`／`Text` 與 `standard.layout`、`kernel/vfs`＋`platform/i18n`、禁止 `define`/`block`/`template` 與有界渲染）。
+- `modules/mail`（`database` `4990001_mail.sql`、`http` `/mail/*`、12 項 `mail.*` 加密與政策設定、`platform/jobs` 交易式佇列且 SMTP I/O 在交易外執行）與 `modules/mailtemplate`（`database` `4990002_mailtemplate.sql`、`http` `/mail-templates/*`、`kernel/cache` 版本戳失效、CAS 覆寫與試渲染把關）。
+- `tools/archguard` 新增 `MAIL_MODULE_ISOLATION` 隔離規則。

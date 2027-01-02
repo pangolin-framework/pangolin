@@ -110,7 +110,70 @@ func checkImports(fset *token.FileSet, file *ast.File, relSlash, modulePath stri
 				Remediation: rem,
 			})
 		}
+
+		// Rule: mail and mailtemplate two-layer & go-mail SDK isolation.
+		if msg, rem := checkMailModuleIsolation(relSlash, imp, modulePath); msg != "" {
+			*out = append(*out, Violation{
+				Rule:        "MAIL_MODULE_ISOLATION",
+				File:        relSlash,
+				Line:        line,
+				Message:     msg,
+				Remediation: rem,
+			})
+		}
 	}
+}
+
+func checkMailModuleIsolation(relSlash, imp, modulePath string) (string, string) {
+	prefix := strings.TrimSuffix(modulePath, "/")
+	if prefix == "" {
+		return "", ""
+	}
+	inDir := func(dir string) bool {
+		return relSlash == dir || strings.HasPrefix(relSlash, dir+"/")
+	}
+	matchesImp := func(target string) bool {
+		return target != "" && (imp == target || strings.HasPrefix(imp, target+"/"))
+	}
+
+	// Only platform/mail/gomail may import github.com/wneessen/go-mail.
+	if !inDir("platform/mail/gomail") && !strings.HasSuffix(prefix, "/platform/mail/gomail") && matchesImp("github.com/wneessen/go-mail") {
+		return fmt.Sprintf("package %q imports go-mail SDK %q outside platform/mail/gomail", relSlash, imp),
+			"keep github.com/wneessen/go-mail strictly encapsulated inside platform/mail/gomail"
+	}
+
+	// Core layers must never import optional Layer 2 mail/mailtemplate modules.
+	for _, core := range []string{"kernel", "application", "domain", "persistence", "security", "tenancy", "events", "platform", "transport"} {
+		if inDir(core) {
+			for _, mod := range []string{"modules/mail", "modules/mailtemplate"} {
+				if matchesImp(prefix + "/" + mod) {
+					return fmt.Sprintf("core package %q imports optional module %q", relSlash, imp),
+						"keep core layers independent of modules/mail and modules/mailtemplate"
+				}
+			}
+		}
+	}
+
+	// Only dedicated HTTP sub-packages may import transport/http.
+	if matchesImp(prefix + "/transport/http") {
+		if (inDir("modules/mail") && !inDir("modules/mail/http")) ||
+			(inDir("modules/mailtemplate") && !inDir("modules/mailtemplate/http")) {
+			return fmt.Sprintf("non-HTTP mail package %q imports transport/http (%q)", relSlash, imp),
+				"move HTTP handlers into modules/mail/http or modules/mailtemplate/http"
+		}
+	}
+
+	// modules/mail and modules/mailtemplate must stay decoupled from each other.
+	if inDir("modules/mail") && !inDir("modules/mailtemplate") && matchesImp(prefix+"/modules/mailtemplate") {
+		return fmt.Sprintf("modules/mail package %q imports modules/mailtemplate (%q)", relSlash, imp),
+			"keep modules/mail and modules/mailtemplate decoupled via platform/mail interfaces"
+	}
+	if inDir("modules/mailtemplate") && matchesImp(prefix+"/modules/mail") {
+		return fmt.Sprintf("modules/mailtemplate package %q imports modules/mail (%q)", relSlash, imp),
+			"use the narrow MailSender interface instead of importing modules/mail"
+	}
+
+	return "", ""
 }
 
 func checkV012ModuleIsolation(relSlash, imp, modulePath string) (string, string) {

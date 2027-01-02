@@ -695,3 +695,61 @@ func TestArchguardEnforcesV012ModuleIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestArchguardEnforcesMailModuleIsolation(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const mp = "example.com/pf"
+	// Violations
+	write("platform/mail/bad_sdk.go", "package mail\nimport _ \"github.com/wneessen/go-mail\"\n")
+	write("platform/x/bad_mod.go", "package x\nimport _ \""+mp+"/modules/mail\"\n")
+	write("modules/mail/bad_http.go", "package mail\nimport _ \""+mp+"/transport/http\"\n")
+	write("modules/mailtemplate/bad_http.go", "package mailtemplate\nimport _ \""+mp+"/transport/http\"\n")
+	write("modules/mail/bad_mt.go", "package mail\nimport _ \""+mp+"/modules/mailtemplate\"\n")
+	write("modules/mailtemplate/bad_mail.go", "package mailtemplate\nimport _ \""+mp+"/modules/mail\"\n")
+	// Allowed
+	write("platform/mail/gomail/ok.go", "package gomail\nimport _ \"github.com/wneessen/go-mail\"\n")
+	write("modules/mail/http/ok.go", "package http\nimport _ \""+mp+"/transport/http\"\n")
+	write("modules/mailtemplate/http/ok.go", "package http\nimport _ \""+mp+"/transport/http\"\n")
+
+	violations, err := archguard.Check(archguard.Config{
+		RootDir:    root,
+		ModulePath: mp,
+	})
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	got := map[string]bool{}
+	for _, v := range violations {
+		if v.Rule == "MAIL_MODULE_ISOLATION" {
+			got[v.File] = true
+		}
+	}
+	wantBad := []string{
+		"platform/mail/bad_sdk.go",
+		"platform/x/bad_mod.go",
+		"modules/mail/bad_http.go",
+		"modules/mailtemplate/bad_http.go",
+		"modules/mail/bad_mt.go",
+		"modules/mailtemplate/bad_mail.go",
+	}
+	for _, f := range wantBad {
+		if !got[f] {
+			t.Fatalf("expected MAIL_MODULE_ISOLATION on %s, got %v", f, got)
+		}
+	}
+	for _, okFile := range []string{"platform/mail/gomail/ok.go", "modules/mail/http/ok.go", "modules/mailtemplate/http/ok.go"} {
+		if got[okFile] {
+			t.Fatalf("unexpected MAIL_MODULE_ISOLATION on allowed file %s", okFile)
+		}
+	}
+}
