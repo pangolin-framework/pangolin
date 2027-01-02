@@ -303,6 +303,8 @@ func runHostSupportAction(
 
 ## 次のステップ
 
+> **発展的な実行可能サンプル（`v0.12.0-dev`）**：`examples/basics` で `go run ./scoped-policy` を実行すると、実 SQLite 上で `tenant` → `org.enterprise` → `org.organization`（`GovernanceOnly`）、`*policy.GrantAuthorizer`、`application.AuthorizedCommandResult` の二重権限 `ResourcePolicy`（`docs.update` / `docs.update.any`）、および User 明示 Deny によるロール Allow 上書きを通しで検証できます。
+
 1. **[権限定義・ロール・4 層 Grant・多由来同期](permissions/definitions-and-grants.md)** へ進み、権限階層宣言・`archguard` 静的検査・ロール管理・OIDC ロール同期の実装を学びましょう。
 2. **[3DB 永続化・FORCE RLS・管理 HTTP API](permissions/storage-and-http.md)** へ進み、PostgreSQL / MySQL / SQLite への永続化と管理 HTTP エンドポイントを構築しましょう。
 3. HTTP リクエスト入口での認証・認可・監査ログ全体の組み立ては、**[HTTP リクエストパイプラインと Endpoints](http-and-audit.md)**、**[監査ログとハッシュチェーン](../platform/audit-logging.md)** や **[リソース Scope と組織拡張](resource-scopes.md)** を参照してください。

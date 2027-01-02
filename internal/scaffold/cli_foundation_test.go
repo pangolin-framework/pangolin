@@ -260,3 +260,44 @@ func TestOrgPermissionsRegistryAndOwnerGrants(t *testing.T) {
 		})
 	}
 }
+
+func TestGeneratedAppUsesRuntimeStartupChecks(t *testing.T) {
+	for _, withOrg := range []bool{false, true} {
+		profile := "tenant-only"
+		if withOrg {
+			profile = "organization-enabled"
+		}
+		t.Run(profile, func(t *testing.T) {
+			dir := create(t, withOrg)
+			rawBytes, err := os.ReadFile(filepath.Join(dir, "internal", "app", "app.go"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := string(rawBytes)
+			if !strings.Contains(src, "StartupChecks:  []func(context.Context, module.Runtime) error{checkStartupCompatibility}") {
+				t.Fatalf("internal/app/app.go does not register checkStartupCompatibility on runtime.Options.StartupChecks:\n%s", src)
+			}
+			_, checkBody, ok := strings.Cut(src, "func checkStartupCompatibility(")
+			if !ok || !strings.Contains(checkBody, "postgres.ValidateAppRole") || !strings.Contains(checkBody, "CheckCompatibility") {
+				t.Fatalf("checkStartupCompatibility missing expected validation calls:\n%s", src)
+			}
+			_, startAndRest, ok := strings.Cut(src, "func (ra *rootApplication) Start(")
+			if !ok {
+				t.Fatalf("rootApplication.Start not found:\n%s", src)
+			}
+			startBody, _, ok := strings.Cut(startAndRest, "\nfunc ")
+			if !ok || strings.Contains(startBody, "checkStartupCompatibility") || strings.Contains(startBody, "checkAndResolve") {
+				t.Fatalf("rootApplication.Start must not invoke startup compatibility checks directly:\n%s", startBody)
+			}
+			if code, out := invoke(t, dir, "check"); code != 0 {
+				t.Fatalf("pangolin check failed: %s", out)
+			}
+			if out, err := exec.Command("go", "-C", dir, "build", "./...").CombinedOutput(); err != nil {
+				t.Fatalf("generated project go build ./... failed: %v\n%s", err, out)
+			}
+			if out, err := exec.Command("go", "-C", dir, "test", "-count=1", "./...").CombinedOutput(); err != nil {
+				t.Fatalf("generated project go test ./... failed: %v\n%s", err, out)
+			}
+		})
+	}
+}

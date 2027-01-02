@@ -143,6 +143,8 @@ if err := publisher.ForProducer("bookstore").PublishJSON(workCtx, "bookstore.boo
 
 :::
 
+> **Docker 不要のエンドツーエンドサンプル（`v0.12.0-dev`）**：`examples/basics` で `go run ./outbox-inbox` を実行すると、実 SQLite 上で `events/database.NewBoundedStore`、`outbox.Worker` のリース配送、`inbox.Receiver` の重複排除・内容衝突アラート、`inbox.Worker` の同一トランザクション投影（M1 手書き `examples/bookstore/infrastructure/replication.go` の代替）を通しで検証できます。
+
 ## 次のステップ
 
 - Command の重複送信防止をまだ確認していない場合は、**[Command 冪等性と結果突合](../data/idempotency.md)** へお進みください。

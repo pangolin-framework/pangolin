@@ -143,6 +143,8 @@ Run the [Domain Event example with SQLite](../domain/domain-event.md) to trace h
 
 :::
 
+> **Docker-free end-to-end sample (`v0.12.0-dev`)**: Run `go run ./outbox-inbox` from `examples/basics` for a real SQLite walkthrough of `events/database.NewBoundedStore`, fenced `outbox.Worker` dispatch, `inbox.Receiver` deduplication and content-conflict alerting, and single-transaction `inbox.Worker` projection (replacing the M1 hand-rolled `examples/bookstore/infrastructure/replication.go`).
+
 ## Next Steps
 
 - Haven't covered duplicate Command protection yet? Read **[Command Idempotency and Result Reconciliation](../data/idempotency.md)**.

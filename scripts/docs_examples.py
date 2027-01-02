@@ -55,7 +55,11 @@ def main():
         'event-envelope': 'event-1 / bookstore.book_created / schema 1\n{"id":"book-1","title":"Go in Action"}',
         'observability': 'Trace correlated: true\n/livez: 204\n/readyz: 204\nJSON log recorded: true',
         'authorization': 'read allowed\nwrite denied\nfeature enabled: write denied',
+        'scoped-policy': 'enterprise_governance_denied_org_content=true\nsibling_org_isolated=true\ncreator_update_allowed=true\npeer_without_update_any_denied=true\nprivileged_with_update_any_allowed=true\nuser_deny_overrides_role=true',
         'external-authz': 'external authorization allowed',
+        'outbox-inbox': 'outbox_dispatched=true\ninbox_duplicate_deduped=true\ninbox_content_conflict=true\ninbox_projected=true views=1',
+        'startup-checks': 'incompatible_rejected=true started_before_migration=false\ncompatible_started=true started_after_migration=true',
+        'commit-unknown': 'scenario_a_err_commit_unknown=true http_status=503 outcome=unknown reconciled_state=succeeded payload={"orderId":"O-101","status":"created"}\nscenario_b_err_commit_unknown=true reconciled_state=unknown',
         'paging-dto': 'page1=2 has_more=true page2=1 replay_rejected=true\nkeyset_sql_ok=true\ndecoded_org=acme decoded_limit=2 openapi_params_ok=true',
         'platform-services': 'Tenant cache isolated: true\nTenant setting: "blue"\nJSON array setting: "mail"\nSetting layers: [user tenant global config default]\nEffective quota: 10\nFeature cannot grant permission: true\nStored update despite notification failure: true\nVersion converged: true',
     }

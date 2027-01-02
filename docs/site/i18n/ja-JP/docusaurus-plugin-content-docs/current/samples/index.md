@@ -9,7 +9,7 @@ import TabItem from '@theme/TabItem';
 
 このページでは、すぐに実行できる panGOlin の全サンプルプログラムをまとめています。まずは**外部サービスの起動が不要**な基礎サンプルから動かし、期待どおりの挙動を確認してから自分のプロジェクトへパターンを取り入れてみてください。
 
-**サンプルのバージョンを選ぶ**　以下のほとんどのサンプルは公開済みの **v0.11.1** タグに含まれています（`external-authz` と `paging-dto` は **`v0.12.0-dev`** 開発ソースにあります）。手元にリポジトリがある場合は直下で `cd examples/basics` を実行します。
+**サンプルのバージョンを選ぶ**　以下のほとんどのサンプルは公開済みの **v0.11.1** タグに含まれています（`external-authz`、`scoped-policy`、`outbox-inbox`、`startup-checks`、`commit-unknown`、`paging-dto` は **`v0.12.0-dev`** 開発ソースにあります）。手元にリポジトリがある場合は直下で `cd examples/basics` を実行します。
 
 リリース済みの **v0.11.1** の基本サンプルを試す場合は `git clone --branch v0.11.1 https://github.com/pangolin-framework/pangolin.git` を実行し、複製先の親ディレクトリから次のように移動します。
 
@@ -46,7 +46,11 @@ cd pangolin/examples/basics
 | ホストの準備状態を確認 | `go run ./lifecycle` | 両モジュールの起動後に `ready: true`、その後は逆順に停止 | [起動と停止](../fundamentals/application-startup.mdx) |
 | 独立した低レベル DI コンテナ（`di.NewRegistry` / `Seal`） | `go run ./dependency-injection` | `Hello, Alice!` | [依存性注入 (DI)](../fundamentals/dependency-injection.mdx) |
 | 権限判定、User 明示 Deny、Feature による非認可 | `go run ./authorization` | `read allowed`、`write denied`、`feature enabled: write denied` | [認可とリソースポリシー](../security/authorization.mdx) |
+| 多層 Scope 階層と二重権限 `ResourcePolicy`（`v0.12.0-dev`） | `go run ./scoped-policy` | 6 行の `true`（Enterprise 分離、兄弟組織分離、二重権限、User Deny） | [認可とリソースポリシー](../security/authorization.mdx) |
 | Mode C 外部権威・`RoleTemplateStore`・`GrantAuthorizer`（`v0.12.0-dev`） | `go run ./external-authz` | `external authorization allowed` | [動的・外部認可](../security/dynamic-and-external-authorization.md) |
+| 現代 Outbox／Inbox 配信・重複排除・内容衝突・同一 tx 投影（`v0.12.0-dev`） | `go run ./outbox-inbox` | `outbox_dispatched=true`、`inbox_duplicate_deduped=true`、`inbox_content_conflict=true`、`inbox_projected=true views=1` | [信頼イベント配信](../events/reliable-delivery.md) |
+| 起動時 `app.StartupChecks` とスキーマ互換性チェック（`v0.12.0-dev`） | `go run ./startup-checks` | `incompatible_rejected=true started_before_migration=false`、`compatible_started=true started_after_migration=true` | [起動とグレースフル停止](../fundamentals/application-startup.mdx) |
+| `UOW_COMMIT_UNKNOWN` HTTP 503 マッピングと冪等突合（`v0.12.0-dev`） | `go run ./commit-unknown` | `scenario_a_err_commit_unknown=true ... reconciled_state=succeeded`、`scenario_b_err_commit_unknown=true reconciled_state=unknown` | [Command べき等性](../data/idempotency.md) |
 | 統一ページング・Keyset SQL・`DecodeQuery`・OpenAPI 3.1（`v0.12.0-dev`） | `go run ./paging-dto` | `page1=2 has_more=true page2=1 replay_rejected=true`、`keyset_sql_ok=true`、`decoded_org=acme decoded_limit=2 openapi_params_ok=true` | [ページングと Query DTO](../data/paging-and-dto.md) |
 | 設定の階層、クォータ、テナントキャッシュ | `go run ./platform-services` | `Setting layers: [user tenant global config default]`、`Effective quota: 10` など 8 行 | [設定と機能](../platform/settings.mdx) |
 | バージョン付き Event Envelope の生成とデシリアライズ | `go run ./event-envelope` | イベント ID、型、スキーマバージョン、書籍 JSON | [イベント形式と設計](../events/integration-events.mdx) |
@@ -106,6 +110,7 @@ MODULEAPP_DEADLINE=2s go run .
 1. **[Bookstore フル API とイベント Worker](../tutorials/bookstore.md)**
    - 隔離された PostgreSQL、NATS、ローカルデモ IdP を起動します。
    - トークン取得、書籍作成（HTTP 201）、クロステナント拒否（HTTP 403）、バックグラウンド Outbox / Inbox 投影を実測します。
+   - **現代構成の注意**：`examples/bookstore` は M1 の E2E 薄片（旧式 `[]module.Module` と手書き `Pool.Begin` の `Replicator`）を保持しています。新規プロジェクトや AI エージェントは `pangolin new`、`checkout`、`moduleapp`、`go run ./outbox-inbox` を参照してください。
    - 各コアパッケージの対応ガイド：
      - `persistence/uow` → [トランザクションと Unit of Work](../data/unit-of-work.md)
      - `persistence/postgres` → [PostgreSQL アダプタ](../data/postgresql.md)

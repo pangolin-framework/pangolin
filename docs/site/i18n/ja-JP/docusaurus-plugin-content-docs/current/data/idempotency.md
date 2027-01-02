@@ -118,6 +118,8 @@ func (s *Service) Create(
 | `unknown` | データベース上にレコードが見つからない | **重要**：レコードが見つからなくても元の操作が永続化されていない 100% の証明にはなりません（レプリケーション遅延やネットワーク分断など）。「未発生」と決めつけず業務上の突合フローへ進んでください。 |
 | `expired` | `Retention` 保持期限を超過している | システムは同じ key による重複防止を保証できなくなったため、自動リトライを停止し手動または業務ルールで対処します。 |
 
+> **実行可能サンプル（`v0.12.0-dev`）**：`examples/basics` で `go run ./commit-unknown` を実行すると、Docker 不要の SQLite で `uow.ErrCommitUnknown`、`transport/http.WriteError` の HTTP `503` Problem Details、`idempotency.Store.Query` による突合（`succeeded` / `unknown`）を実測できます。
+
 ---
 
 ## 4. セキュリティと外部副作用の注意点

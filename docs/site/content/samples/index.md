@@ -9,7 +9,7 @@ import TabItem from '@theme/TabItem';
 
 這一頁彙整了 panGOlin 所有可直接執行的範例程式。你可以先從**無需啟動外部服務**的基礎範例跑起，確認行為符合預期後，再直接參考或搬移到自己的專案。
 
-**選擇範例版本**　以下多數範例位於已發布的 **v0.11.1** tag（`external-authz` 與 `paging-dto` 位於 **`v0.12.0-dev`** 開發原始碼）。已有倉庫原始碼時，直接從倉庫根目錄執行 `cd examples/basics`。
+**選擇範例版本**　以下多數範例位於已發布的 **v0.11.1** tag（`external-authz`、`scoped-policy`、`outbox-inbox`、`startup-checks`、`commit-unknown` 與 `paging-dto` 位於 **`v0.12.0-dev`** 開發原始碼）。已有倉庫原始碼時，直接從倉庫根目錄執行 `cd examples/basics`。
 
 若要執行已發布的 **v0.11.1** 基礎範例，可先執行 `git clone --branch v0.11.1 https://github.com/pangolin-framework/pangolin.git`，再從下載位置進入範例目錄。
 
@@ -46,7 +46,11 @@ cd pangolin/examples/basics
 | 手動檢查 Host 就緒狀態 | `go run ./lifecycle` | 兩個模組啟動後印出 `ready: true`，再反序停止 | [應用啟停](../fundamentals/application-startup.mdx) |
 | 獨立低階 DI 容器（`di.NewRegistry`／`Seal`） | `go run ./dependency-injection` | `Hello, Alice!` | [依賴注入](../fundamentals/dependency-injection.mdx) |
 | 權限判斷、User 明確 Deny 與 Feature 不授權 | `go run ./authorization` | `read allowed`、`write denied`、`feature enabled: write denied` | [權限與資源政策](../security/authorization.mdx) |
+| 多層 Scope 階層與雙權限 `ResourcePolicy`（`v0.12.0-dev`） | `go run ./scoped-policy` | 6 行 `true`（Enterprise 隔離、兄弟組織隔離、雙權限與 User Deny） | [權限與資源政策](../security/authorization.mdx) |
 | Mode C 外部權威、`RoleTemplateStore` 與 `GrantAuthorizer`（`v0.12.0-dev`） | `go run ./external-authz` | `external authorization allowed` | [動態與外部權限授權](../security/dynamic-and-external-authorization.md) |
+| 現代 Outbox／Inbox 配送、去重、內容衝突與同交易投影（`v0.12.0-dev`） | `go run ./outbox-inbox` | `outbox_dispatched=true`、`inbox_duplicate_deduped=true`、`inbox_content_conflict=true`、`inbox_projected=true views=1` | [可靠事件配送](../events/reliable-delivery.md) |
+| 啟動期 `app.StartupChecks` 與 Schema 相容性攔截（`v0.12.0-dev`） | `go run ./startup-checks` | `incompatible_rejected=true started_before_migration=false`、`compatible_started=true started_after_migration=true` | [應用啟動與停機](../fundamentals/application-startup.mdx) |
+| `UOW_COMMIT_UNKNOWN` HTTP 503 映射與冪等對帳（`v0.12.0-dev`） | `go run ./commit-unknown` | `scenario_a_err_commit_unknown=true ... reconciled_state=succeeded`、`scenario_b_err_commit_unknown=true reconciled_state=unknown` | [Command 冪等](../data/idempotency.md) |
 | 統一分頁契約、Keyset SQL、`DecodeQuery` 與 OpenAPI 3.1（`v0.12.0-dev`） | `go run ./paging-dto` | `page1=2 has_more=true page2=1 replay_rejected=true`、`keyset_sql_ok=true`、`decoded_org=acme decoded_limit=2 openapi_params_ok=true` | [分頁與 Query DTO](../data/paging-and-dto.md) |
 | 分層設定、配額與租戶快取 | `go run ./platform-services` | `Setting layers: [user tenant global config default]`、`Effective quota: 10` 等 8 行 | [分層設定與 Features](../platform/settings.mdx) |
 | 建立與反序列化版本化 Event Envelope | `go run ./event-envelope` | 事件 ID、型別、Schema 版本與書籍 JSON | [事件格式與設計](../events/integration-events.mdx) |
@@ -106,6 +110,7 @@ MODULEAPP_DEADLINE=2s go run .
 1. **[Bookstore 完整 API 與事件 Worker](../tutorials/bookstore.md)**
    - 啟動隔離的 PostgreSQL、NATS 與本機示範 IdP。
    - 實測登入取 Token、建立書籍（HTTP 201）、跨租戶存取被拒（HTTP 403）與背景 Outbox／Inbox 投影。
+   - **現代寫法提醒**：`examples/bookstore` 保留了 M1 垂直切片的 E2E 薄片（含舊版 `[]module.Module` 與手刻 `Pool.Begin` 的 `Replicator`）；新專案與 AI 實作請改以 `pangolin new`、`checkout`、`moduleapp` 與 `go run ./outbox-inbox` 為範本。
    - 各核心套件對應位置：
      - `persistence/uow` → [使用交易與工作單元](../data/unit-of-work.md)
      - `persistence/postgres` → [PostgreSQL Adapter](../data/postgresql.md)

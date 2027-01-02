@@ -11,6 +11,10 @@ import TabItem from '@theme/TabItem';
 >
 > **Two Bookstore Examples**: This page uses the **complete two-process sample built into the framework repository (`examples/bookstore`)**, where creating a book returns **HTTP 201** with a `version` field. If you want to scaffold your own standalone project with the CLI (create/read both return HTTP 200 with only `id`/`title`), see **[Build Your Own Bookstore with the CLI](generated-bookstore.md)**.
 
+:::info[Modern Reference Guidance for New Projects and AI Agents]
+`examples/bookstore` preserves the M1 regression-test thin slice `Replicator` (`r.Pool.Begin`) and legacy `[]module.Module` bootstrap. Do not copy those patterns for new services; follow **[Build Your Own Bookstore with the CLI](generated-bookstore.md)**, [Bookstore Checkout Walkthrough](../domain/checkout.mdx), and the Docker-free `go run ./outbox-inbox` (`examples/basics/outbox-inbox`) sample instead.
+:::
+
 After completing this tutorial, you will see a real multi-tenant panGOlin system running end to end:
 
 ```text
