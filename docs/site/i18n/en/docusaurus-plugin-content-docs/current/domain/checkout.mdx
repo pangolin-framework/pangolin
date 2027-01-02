@@ -35,7 +35,7 @@ import moduleTests from '../_snippets/checkout-bootstrap-module_test.go';
 
 ## Run checkout and inspect the stored results
 
-Use a **v0.11.1 checkout** and the project's Go 1.27.4 toolchain. Start at the repository root. The sample module uses the local framework through `replace` and creates a fresh in-memory SQLite database each run. No Docker or external services are required.
+Use a **v0.11.1 checkout** and the project's Go 1.27.5 toolchain. Start at the repository root. The sample module uses the local framework through `replace` and creates a fresh in-memory SQLite database each run. No Docker or external services are required.
 
 Check that `VERSION` at the repository root reads `0.11.1` and that `examples/basics/checkout/main.go` exists. Earlier releases lack this example. In `examples/basics/go.mod`, `replace github.com/pangolin-framework/pangolin => ../..` points to the local repository source.
 

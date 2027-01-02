@@ -14,7 +14,7 @@ After completing this page, you will have a brand-new Go project **`hello-pangol
 ## 1. Environment and Prerequisites
 
 ### For getting started (this page and the first tutorials), you only need:
-- **Go 1.27.4** (or a compatible newer version): run `go version` in your terminal to verify.
+- **Go 1.27.5** (or a compatible newer version): run `go version` in your terminal to verify.
 - Any Go editor (such as VS Code with the Go extension, or GoLand).
 
 ### Not needed yet:

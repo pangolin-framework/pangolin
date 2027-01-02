@@ -14,7 +14,7 @@ import TabItem from '@theme/TabItem';
 ## 1. インストール・初期環境の問題
 
 ### `go get` または `go mod tidy` でパッケージをダウンロードできない
-- **原因**: 現在のターミナルが `hello-pangolin` プロジェクトディレクトリにいない、Go バージョンが `1.27.4` 未満、またはローカルネットワーク／`GOPROXY` がモジュールプロキシや GitHub に到達できない。
+- **原因**: 現在のターミナルが `hello-pangolin` プロジェクトディレクトリにいない、Go バージョンが `1.27.5` 未満、またはローカルネットワーク／`GOPROXY` がモジュールプロキシや GitHub に到達できない。
 - **修正**: `go version` と `go env GOPROXY` で環境を確認し、[インストールページ](../getting-started/installation.md) に従ってプロジェクトディレクトリ内で `go get github.com/pangolin-framework/pangolin@v0.11.1` を実行してください。
 
 ### `no Go files` エラー、または `go mod tidy` 実行後に依存関係が消える

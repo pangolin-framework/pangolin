@@ -56,7 +56,7 @@ This page covers **panGOlin Framework v0.12.0-dev** (latest released stable vers
 
 ## 2. Verified Toolchain & External Dependency Versions
 
-- **Go**: `1.27.4`
+- **Go**: `1.27.5`
 - **Full 3-database platform verification stack**: PostgreSQL `18.7`, MySQL `8.4`, embedded pure-Go SQLite (`modernc.org/sqlite`, requiring neither CGO nor an external DB process), plus NATS `2.15.3` (JetStream FileStorage)
 - **Basic tutorial requirements**: Zero external services—Go only (running full repo examples also requires Git).
 

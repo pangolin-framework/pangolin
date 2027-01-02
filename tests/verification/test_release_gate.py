@@ -35,7 +35,7 @@ def drill_fixture(commit=COMMIT, source=SOURCE, platform="windows-amd64", projec
         "working_tree_dirty": dirty,
         "evidence_class": "development-only" if dirty else "evidence-ready",
         "platform": platform,
-        "platform_details": {"GOOS": platform.split("-")[0], "GOARCH": "amd64", "GOVERSION": "go1.27.4", "CGO_ENABLED": "1"},
+        "platform_details": {"GOOS": platform.split("-")[0], "GOARCH": "amd64", "GOVERSION": "go1.27.5", "CGO_ENABLED": "1"},
         "compose": {"project": project.removesuffix("-drills"), "files": ["deploy/compose/ci.yaml"]},
         "project": project,
         "status": "passed",
@@ -72,7 +72,7 @@ def drill_fixture(commit=COMMIT, source=SOURCE, platform="windows-amd64", projec
                 "commands": [],
                 "checks": {
                     "hardware": "test-host",
-                    "go_version": "go1.27.4",
+                    "go_version": "go1.27.5",
                     "database": "PostgreSQL 18.7",
                     "broker": "NATS 2.15.3",
                     "pool_size": 8,

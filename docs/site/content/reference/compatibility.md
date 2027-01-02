@@ -56,7 +56,7 @@ description: 一覽 panGOlin v0.12.0-dev（最新已發布正式版 v0.11.1）�
 
 ## 2. 實測驗證的工具鏈與外部相依版本
 
-- **Go**：`1.27.4`
+- **Go**：`1.27.5`
 - **完整三資料庫平台整合驗證環境**：PostgreSQL `18.7`、MySQL `8.4`、內嵌純 Go SQLite（`modernc.org/sqlite`，不需 CGO 或外部資料庫程序），另含 NATS `2.15.3`（JetStream FileStorage）
 - **基礎教學需求**：零外部服務，僅需 Go（執行倉庫完整範例時另需 Git）。
 

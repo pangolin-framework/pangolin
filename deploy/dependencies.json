@@ -1,5 +1,5 @@
 {
-  "reviewed_at": "2026-11-24",
+  "reviewed_at": "2027-01-02",
   "modules": [
     {
       "module": "filippo.io/edwards25519",
@@ -91,8 +91,8 @@
     },
     {
       "module": "github.com/coder/websocket",
-      "version": "v1.8.15",
-      "sum": "h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=",
+      "version": "v1.8.17",
+      "sum": "h1:nA5x7JVYEZI8GU0EG97skw9fhLA7pmsODOSM8En1JdU=",
       "license_file": "LICENSE.txt",
       "license_sha256": "cc0975a5f6305145bdd7b41ce9479632fdac3870e6ac4281f28017f18c767c4e",
       "license": "ISC"
@@ -211,8 +211,8 @@
     },
     {
       "module": "github.com/go-sql-driver/mysql",
-      "version": "v1.10.1",
-      "sum": "h1:arlSnNLq6a5yxGxV7qg9lF4j0C+KwD6NbQyKr9QL6ME=",
+      "version": "v1.11.0",
+      "sum": "h1:0dFnuu2mR7g+8Smo/rL18y1WnTLgVrHttzSahf20Gb4=",
       "license_file": "LICENSE",
       "license_sha256": "fab3dd6bdab226f1c08630b1dd917e11fcb4ec5e1e020e2c16f83a0a13863e85",
       "license": "MPL-2.0"
@@ -299,16 +299,16 @@
     },
     {
       "module": "github.com/jackc/pgx/v5",
-      "version": "v5.12.0",
-      "sum": "h1:hWwax8YiGT0YiN50U1oIDn5kgR7KC2tG3rmavwpPkxY=",
+      "version": "v5.14.1",
+      "sum": "h1:9d8C8r51W0ehTV8b2CcssGzmSZxBMR0lUxgmFpGvVOI=",
       "license_file": "LICENSE",
       "license_sha256": "467f95e074fe23079a5623ed652619682692041b8551da27e3c2ddb9659a1507",
       "license": "MIT"
     },
     {
       "module": "github.com/jackc/puddle/v2",
-      "version": "v2.2.3",
-      "sum": "h1:f8HoREISb3l5eO9coPgK7U3hKLhWGokOFVcThl5jrao=",
+      "version": "v2.2.4",
+      "sum": "h1:N6Mz6EGB9DL0bz3OEfxJ7eoOpjRHnnjpOh+G8kbLoG8=",
       "license_file": "LICENSE",
       "license_sha256": "2d50e98a4900b4d6457a38d39c1432fdc156fc2f7b365f2e33ec9344acbb0057",
       "license": "MIT"
@@ -339,8 +339,8 @@
     },
     {
       "module": "github.com/kr/pretty",
-      "version": "v0.3.1",
-      "sum": "h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=",
+      "version": "v0.3.0",
+      "sum": "h1:WgNl7dwNpEZ6jJ9k1snq4pZsg7DOEN8hP9Xw0Tsjwk0=",
       "license_file": "License",
       "license_sha256": "283c28b781bc7487bd7bcaf453cbd811f5ee8d7ce625cfcf8dcacae6ba1f4bb5",
       "license": "MIT"
@@ -363,8 +363,8 @@
     },
     {
       "module": "github.com/mfridman/interpolate",
-      "version": "v0.0.2",
-      "sum": "h1:pnuTK7MQIxxFz1Gr+rjSIx9u7qVjf5VOoM/u6BbAxPY=",
+      "version": "v0.2.0",
+      "sum": "h1:HM9ID8p6CUxoMJX+fECOtGQ2Mu7TW/GIMPyu48nnvUg=",
       "license_file": "LICENSE.txt",
       "license_sha256": "21408182c12c98d402fa38a8b678560dc63fd6bada5a0017722883e4b79e6620",
       "license": "MIT"
@@ -411,16 +411,16 @@
     },
     {
       "module": "github.com/nats-io/nats.go",
-      "version": "v1.47.0",
-      "sum": "h1:YQdADw6J/UfGUd2Oy6tn4Hq6YHxCaJrVKayxxFqYrgM=",
+      "version": "v1.56.0",
+      "sum": "h1:z1p2yNGsIEoz1j6QhRMmZi4WEiaPBXBeg6qMIM27wzY=",
       "license_file": "LICENSE",
       "license_sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
       "license": "Apache-2.0"
     },
     {
       "module": "github.com/nats-io/nkeys",
-      "version": "v0.4.11",
-      "sum": "h1:q44qGV008kYd9W1b1nEBkNzvnWxtRSQ7A8BoqRrcfa0=",
+      "version": "v0.4.16",
+      "sum": "h1:rd5oAuLOb8mnAycB0xleuEBNS1pVVnN0fv/FF34Eypg=",
       "license_file": "LICENSE",
       "license_sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
       "license": "Apache-2.0"
@@ -491,8 +491,8 @@
     },
     {
       "module": "github.com/pressly/goose/v3",
-      "version": "v3.30.0",
-      "sum": "h1:hmsrzlpLLKiIxukTV1YKCfSoM/F0QZGGmJLsbXcYD/I=",
+      "version": "v3.30.2",
+      "sum": "h1:BybLz+oUOSFZcyEa5J8Mn8CCafx9/9pG7ga9bAHCgM4=",
       "license_file": "LICENSE",
       "license_sha256": "f23985556a879c0e68bb4e136ee4b88a550d26fa33db77a65d76b721c93093ef",
       "license": "MIT"
@@ -514,28 +514,12 @@
       "license": "BSD-3-Clause"
     },
     {
-      "module": "github.com/rogpeppe/go-internal",
-      "version": "v1.14.1",
-      "sum": "h1:UQB4HGPB6osV0SQTLymcB4TgvyWu6ZyliaW0tI/otEQ=",
-      "license_file": "LICENSE",
-      "license_sha256": "4835612df0098ca95f8e7d9e3bffcb02358d435dbb38057c844c99d7f725eb20",
-      "license": "BSD-3-Clause"
-    },
-    {
       "module": "github.com/segmentio/asm",
       "version": "v1.2.1",
       "sum": "h1:DTNbBqs57ioxAD4PrArqftgypG4/qNpXoJx8TVXxPR0=",
       "license_file": "LICENSE",
       "license_sha256": "cca993712df289a5958bdef69031a5dac0f951ac15afeb313f9eeea55ed59443",
       "license": "MIT-0"
-    },
-    {
-      "module": "github.com/sethvargo/go-retry",
-      "version": "v0.5.0",
-      "sum": "h1:JYfFKmVJ8ER06GReN1efzc5cm52BrVsFVzmcHiKJwfY=",
-      "license_file": "LICENSE",
-      "license_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-      "license": "Apache-2.0"
     },
     {
       "module": "github.com/shopspring/decimal",
@@ -635,8 +619,8 @@
     },
     {
       "module": "go.opentelemetry.io/auto/sdk",
-      "version": "v1.2.1",
-      "sum": "h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=",
+      "version": "v1.2.2",
+      "sum": "h1:ErNn7NW2t1F9CFBLb9iyPMyLRbcEd07l5m/StCe9AEE=",
       "license_file": "LICENSE",
       "license_sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
       "license": "Apache-2.0"
@@ -651,56 +635,64 @@
     },
     {
       "module": "go.opentelemetry.io/otel",
-      "version": "v1.47.0",
-      "sum": "h1:j7ALJ/zgkS7Z6aeJW09p8VC9804bC+PpeTfCD4XPnOM=",
+      "version": "v1.48.0",
+      "sum": "h1:+B+p9J2Mt8jNFzbQddQzBt5dcwIzjYZVeRE1pPaTI6Y=",
       "license_file": "LICENSE",
       "license_sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40",
       "license": "Apache-2.0"
     },
     {
       "module": "go.opentelemetry.io/otel/log",
-      "version": "v1.47.0",
-      "sum": "h1:cOTS1CcLbSQeZKanGJ+0JpF/+t4PELi3O3bbl2lqCcI=",
+      "version": "v1.48.0",
+      "sum": "h1:End7kfHjTOT7m2aQxasIeXyk03VkGja8OLy/z11DzOw=",
+      "license_file": "LICENSE",
+      "license_sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40",
+      "license": "Apache-2.0"
+    },
+    {
+      "module": "go.opentelemetry.io/otel/log/global",
+      "version": "v1.48.0",
+      "sum": "h1:Vu8wgWqVrQM1xaDn05K3psZdq0CaWLEktGTqCYuMw4g=",
       "license_file": "LICENSE",
       "license_sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40",
       "license": "Apache-2.0"
     },
     {
       "module": "go.opentelemetry.io/otel/metric",
-      "version": "v1.47.0",
-      "sum": "h1:4PptaldXx3Eat1XjMZ68pPJEs5wrhlemctZE9a3UdWY=",
+      "version": "v1.48.0",
+      "sum": "h1:cnE2xH39/AzZLwuCs5Z8f0y92kdskuAz25cSU+tCXiA=",
       "license_file": "LICENSE",
       "license_sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40",
       "license": "Apache-2.0"
     },
     {
       "module": "go.opentelemetry.io/otel/metric/x",
-      "version": "v0.69.0",
-      "sum": "h1:DjRLr15H83v+hCW7JA9NoJvOkYTtmq5YoDRbe9deYpM=",
+      "version": "v0.70.0",
+      "sum": "h1:Td11/3l9/LFa5NhIesdVZimVrDYYweXW0PmpLeZ7viI=",
       "license_file": "LICENSE",
       "license_sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40",
       "license": "Apache-2.0"
     },
     {
       "module": "go.opentelemetry.io/otel/sdk",
-      "version": "v1.47.0",
-      "sum": "h1:zWXEr4j2lFefG87TU6Yg8a7ngfohIKFZHKp0Hf5hC6I=",
+      "version": "v1.48.0",
+      "sum": "h1:qlsDCB0xHG2Fp0MRlPAIoK/I7aMKKJJJCbLfY7U7uQI=",
       "license_file": "LICENSE",
       "license_sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40",
       "license": "Apache-2.0"
     },
     {
       "module": "go.opentelemetry.io/otel/sdk/metric",
-      "version": "v1.47.0",
-      "sum": "h1:lfISg2j93VT6yqdk9OfUaZmw/GfcZqCCV3jdXtsPnKw=",
+      "version": "v1.48.0",
+      "sum": "h1:zu7cDV8E+M/ZMSHuG4xXp+mJerzJZ9Gvd9PVqzPPa4s=",
       "license_file": "LICENSE",
       "license_sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40",
       "license": "Apache-2.0"
     },
     {
       "module": "go.opentelemetry.io/otel/trace",
-      "version": "v1.47.0",
-      "sum": "h1:JOjX/Oci8K94QHddo+bbfya/Ai/nf6/dt9ZfrFNWSrM=",
+      "version": "v1.48.0",
+      "sum": "h1:iHfNaHEbGEuR+KbEI9A53POz65oqZN4Et+QcRma2iGk=",
       "license_file": "LICENSE",
       "license_sha256": "1ae07514be1d7bb33f0698f8d91fb51b8b9fe1463157ec1c72081a49b9bc6f40",
       "license": "Apache-2.0"
@@ -731,8 +723,8 @@
     },
     {
       "module": "golang.org/x/crypto",
-      "version": "v0.58.0",
-      "sum": "h1:COkYLr4k7nDI4r6QtMML2AfzeIswWHAJthLS6K/M/54=",
+      "version": "v0.62.0",
+      "sum": "h1:fnfBGeDTM7ALeYoo88VbAksoKfWscObCOiUvImAbwZo=",
       "license_file": "LICENSE",
       "license_sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
       "license": "BSD-3-Clause"
@@ -747,16 +739,16 @@
     },
     {
       "module": "golang.org/x/mod",
-      "version": "v0.42.0",
-      "sum": "h1:ICeL3t2L30ljSPHHxDnR4fqVcBt/zR2zJAb9juavmQg=",
+      "version": "v0.43.0",
+      "sum": "h1:MFuq5J6s35W9D3IjkwyWc9vHh0nENOrt5K8Iof4ofmg=",
       "license_file": "LICENSE",
       "license_sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
       "license": "BSD-3-Clause"
     },
     {
       "module": "golang.org/x/net",
-      "version": "v0.62.0",
-      "sum": "h1:18ELalfM5+XNRwzM2nYqXsZQ9ByS1uhj2O/U7+5jqRY=",
+      "version": "v0.65.0",
+      "sum": "h1:NiZK95UyWpPSIeZVsl5H2z+a8qIkbdgqW0FklA2Bpmw=",
       "license_file": "LICENSE",
       "license_sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
       "license": "BSD-3-Clause"
@@ -771,32 +763,32 @@
     },
     {
       "module": "golang.org/x/sys",
-      "version": "v0.50.0",
-      "sum": "h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=",
+      "version": "v0.51.0",
+      "sum": "h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=",
       "license_file": "LICENSE",
       "license_sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
       "license": "BSD-3-Clause"
     },
     {
       "module": "golang.org/x/term",
-      "version": "v0.47.0",
-      "sum": "h1:cpyOwQkr2Nzxe2p6KnrTG7Ei2wtzjsuSjhpXXepZ/BM=",
+      "version": "v0.49.0",
+      "sum": "h1:oW3KVlANijdXEC55bgoaNdUeP5RwPj3Wlfc+I41q3+U=",
       "license_file": "LICENSE",
       "license_sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
       "license": "BSD-3-Clause"
     },
     {
       "module": "golang.org/x/text",
-      "version": "v0.44.0",
-      "sum": "h1:YItdp/mQNGnsmrgpcdA5yQ3bnRxCfo/Tj/iByGW9GGo=",
+      "version": "v0.45.0",
+      "sum": "h1:cld7bVBlRl50y3P0xk8sJHwwJGrV9w1Nl2dBJV9SHvs=",
       "license_file": "LICENSE",
       "license_sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
       "license": "BSD-3-Clause"
     },
     {
       "module": "golang.org/x/tools",
-      "version": "v0.52.0",
-      "sum": "h1:ryxg4U63oaUYk7uOLTF37n43f4qgtGvqV4Ioit1BaEs=",
+      "version": "v0.53.0",
+      "sum": "h1:T3bIVp3zjHG9/aEiFk6BXxFh5/Vcbk7JA5hRq1cG8IU=",
       "license_file": "LICENSE",
       "license_sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
       "license": "BSD-3-Clause"
@@ -947,8 +939,8 @@
     },
     {
       "module": "modernc.org/sqlite",
-      "version": "v1.62.0",
-      "sum": "h1:gMaCjSM1qpl+iOjiWhR1LYP3zqrYDI+5GYLGt6veP2g=",
+      "version": "v1.64.0",
+      "sum": "h1:xCoLcRc2g33gLkmaRrcsJLitr4TRMQGGb3H4HYs3mbM=",
       "license_file": "LICENSE",
       "license_sha256": "c6fe05491a60ae13bcd223088d2705e36dede24e5587226231d2459ada5c4822",
       "license": "BSD-3-Clause"

@@ -56,7 +56,7 @@ description: panGOlin v0.12.0-dev（最新安定版 v0.11.1）で検証済み・
 
 ## 2. 実機検証済みのツールチェーンと外部依存バージョン
 
-- **Go**: `1.27.4`
+- **Go**: `1.27.5`
 - **3 データベース完全プラットフォーム検証環境**: PostgreSQL `18.7`、MySQL `8.4`、組み込み純粋 Go SQLite（`modernc.org/sqlite`、CGO や外部 DB プロセス不要）、および NATS `2.15.3`（JetStream FileStorage）
 - **基本チュートリアル要件**: 外部サービス不要、Go のみ（リポジトリの完全サンプル実行時は Git も必要）。
 

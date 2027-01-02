@@ -1,6 +1,6 @@
 {
   "tool":"github.com/pressly/goose/v3",
-  "version":"v3.30.0",
+  "version":"v3.30.2",
   "lock_key_hex":"70616e676f6c696e",
   "version_table":"pangolin.goose_db_version",
   "order":["core","organization","bookstore"],

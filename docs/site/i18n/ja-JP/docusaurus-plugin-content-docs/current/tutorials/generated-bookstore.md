@@ -13,7 +13,7 @@ import TabItem from '@theme/TabItem';
 
 ## 事前準備
 
-- **Go 1.27.4**、**Docker Linux Engine / Compose**。
+- **Go 1.27.5**、**Docker Linux Engine / Compose**。
 - **ターミナル環境**：Windows では **PowerShell**、Linux / macOS では **Bash** と `curl`。
 - ローカルの loopback ポート **`15642`・`18280`・`18281`** が他プロセスに使われていないこと。
 - `go install` で `pangolin` CLI を導入するだけで利用でき、Node.js や Python は不要です。
