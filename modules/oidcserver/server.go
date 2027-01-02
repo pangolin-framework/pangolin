@@ -352,7 +352,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r.URL.Path = path
 	if path == "/.well-known/openid-configuration" {
-		r.URL.Path += s.path
+		r.URL.Path = s.path + path
 	}
 	ctx, e := s.bind(r.Context())
 	if e != nil {

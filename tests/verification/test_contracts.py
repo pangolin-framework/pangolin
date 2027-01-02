@@ -181,7 +181,7 @@ class ContractChecks(unittest.TestCase):
 
     def test_runtime_bundle_is_identical_for_lf_and_crlf_checkouts(self):
         fixtures = {
-            "go.mod": "module github.com/pangolin-framework/pangolin\n\ngo 1.27.4\n",
+            "go.mod": "module github.com/pangolin-framework/pangolin\n\ngo 1.27.5\n",
             "go.sum": "fixture checksum\n", "VERSION": "0.8.0-dev\n",
             "LICENSE": "license line one\nlicense line two\n", "NOTICE": "notice\n",
             "internal/testkit/idp/idp.go": "package devidp\n",

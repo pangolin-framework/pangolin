@@ -1,4 +1,4 @@
-# Pinned Linux/amd64 CI runner: exact Go 1.27.4 toolchain, PostgreSQL 18.7
+# Pinned Linux/amd64 CI runner: exact Go 1.27.5 toolchain, PostgreSQL 18.7
 # client tools (pg_dump/pg_restore/psql + libpq) for backup/restore drills, and
 # digest-pinned Node.js 22 runtime for the official @microsoft/signalr client
 # harness and Docusaurus documentation builds.
@@ -6,7 +6,7 @@
 # No package manager, floating downloads, or Docker socket is needed in the runner.
 FROM postgres:18.7-bookworm@sha256:194e55feb2597b1465dbee81cc9fd8d204566cd2eb42c8d22fd6c931a38781b1 AS postgres_tools
 FROM node:22-bookworm@sha256:81ad3f93f122008a146891525948c689cfd8e9ff9f8cb8445cc95991d7a0251c AS node_runtime
-FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea
+FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e
 COPY --from=postgres_tools /usr/lib/postgresql/18/bin/pg_dump /usr/local/bin/pg_dump
 COPY --from=postgres_tools /usr/lib/postgresql/18/bin/pg_restore /usr/local/bin/pg_restore
 COPY --from=postgres_tools /usr/lib/postgresql/18/bin/psql /usr/local/bin/psql

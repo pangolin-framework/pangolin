@@ -6,10 +6,10 @@
 
 從 repository root 操作。固定版本：
 
-- **Go** `1.27.4`
+- **Go** `1.27.5`
 - **PostgreSQL** `18.7`、**MySQL** `8.4`、**SQLite**（純 Go 驅動）
 - **NATS JetStream** `2.15.3`
-- **Goose** `3.30.0`、**sqlc** `1.31.1`（Windows 使用 `.cache/bin/sqlc.exe`，固定 Linux runner 使用 `.cache/linux-bin/sqlc`）
+- **Goose** `3.30.2`、**sqlc** `1.31.1`（Windows 使用 `.cache/bin/sqlc.exe`，固定 Linux runner 使用 `.cache/linux-bin/sqlc`）
 - **Node.js 22 / npm**（用於 `examples/realtime/client` 官方 `@microsoft/signalr` 測試與 `docs/site/`）
 - **Docker / Compose**（用於隔離資料庫／Broker 服務與固定 OCI Linux/amd64 `-race` runner）
 

@@ -4,7 +4,7 @@ Usage:
   python scripts/linux_runner.py --project <name>
 
 Builds the single digest-pinned Linux/amd64 runner image
-(deploy/docker/Dockerfile.ci-runner: Go 1.27.4 + PostgreSQL 18.7 tools +
+(deploy/docker/Dockerfile.ci-runner: Go 1.27.5 + PostgreSQL 18.7 tools +
 Node.js 22), starts the host-owned NATS restart barrier, mounts this repository
 for artifacts, and executes /source/scripts/linux_entry.py inside the container.
 """

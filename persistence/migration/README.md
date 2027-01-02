@@ -1,6 +1,6 @@
 # Goose 部署遷移
 
-`New(sqlDB, dialect, fs, minimum, maximum, opts...)` 實作 PostgreSQL／MySQL／SQLite 部署 Runner；`NewPostgres(sqlDB, fs, minimum, maximum, opts...)` 是同一實作的 PostgreSQL 形式。`Apply` 驗證模組 DAG、缺漏／重複版本與版本順序，再以 Goose v3.30.0 執行。預設所有模組共用 `pangolin.goose_db_version`（MySQL／SQLite 為 `pangolin_goose_db_version`）及 `LockKey=0x70616e676f6c696e` 的 session advisory lock。JoinFS 可掛載各 package 的 embedded migration。
+`New(sqlDB, dialect, fs, minimum, maximum, opts...)` 實作 PostgreSQL／MySQL／SQLite 部署 Runner；`NewPostgres(sqlDB, fs, minimum, maximum, opts...)` 是同一實作的 PostgreSQL 形式。`Apply` 驗證模組 DAG、缺漏／重複版本與版本順序，再以 Goose v3.30.2 執行。預設所有模組共用 `pangolin.goose_db_version`（MySQL／SQLite 為 `pangolin_goose_db_version`）及 `LockKey=0x70616e676f6c696e` 的 session advisory lock。JoinFS 可掛載各 package 的 embedded migration。
 
 ## 補跑與版本空間（Options）
 

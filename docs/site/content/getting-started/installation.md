@@ -14,7 +14,7 @@ import TabItem from '@theme/TabItem';
 ## 1. 環境與工具準備
 
 ### 基礎起步（本頁與前幾篇教學）只需要：
-- **Go 1.27.4**（或以上相容版本）：在終端機執行 `go version` 確認。
+- **Go 1.27.5**（或以上相容版本）：在終端機執行 `go version` 確認。
 - 任意 Go 編輯器（如 VS Code + Go 擴充套件，或 GoLand）。
 
 ### 暫時**不需要**安裝：

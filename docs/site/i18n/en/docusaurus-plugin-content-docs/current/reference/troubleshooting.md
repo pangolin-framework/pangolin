@@ -14,7 +14,7 @@ This guide collects the most common error messages and stumbling blocks teams en
 ## 1. Installation and Environment Setup
 
 ### `go get` or `go mod tidy` fails to download packages
-- **Cause**: Terminal is not inside the `hello-pangolin` project directory, Go version is older than `1.27.4`, or local network / `GOPROXY` cannot reach the module proxy or GitHub.
+- **Cause**: Terminal is not inside the `hello-pangolin` project directory, Go version is older than `1.27.5`, or local network / `GOPROXY` cannot reach the module proxy or GitHub.
 - **Fix**: Run `go version` and `go env GOPROXY` to inspect your environment, then follow [Installation](../getting-started/installation.md) and run `go get github.com/pangolin-framework/pangolin@v0.11.1` inside the project directory.
 
 ### `no Go files` or dependencies disappear after `go mod tidy`
